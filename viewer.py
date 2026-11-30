@@ -232,6 +232,16 @@ BUILD_STALL_AFTER_SEC = int(os.environ.get("VIEWER_BUILD_STALL_AFTER_SEC", "600"
 # respawn stops until a human forces a build (POST /api/graph/build).
 BUILD_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_BUILD_STAGE_CEILING_SEC", "3600"))
 BUILD_MAX_STALL_KILLS = int(os.environ.get("VIEWER_BUILD_MAX_STALL_KILLS", "2"))
+# H5 (docs/hardening/PLAN.md): Skein build supervision mirrors the graph
+# pattern — a status file (CACHE_DIR/skein_build_status.json) heartbeated
+# by a viewer monitor thread independent of stage progress, a two-tier
+# watchdog whose kill authority is a dead heartbeat only (a live
+# heartbeat is never killed, however long the stage runs — 0021), and a
+# persisted stall_kills loop guard. See docs/hardening/H5_RECORD.md.
+SKEIN_HEARTBEAT_SEC = float(os.environ.get("VIEWER_SKEIN_HEARTBEAT_SEC", "20"))
+SKEIN_STALL_AFTER_SEC = int(os.environ.get("VIEWER_SKEIN_STALL_AFTER_SEC", "600"))
+SKEIN_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_SKEIN_STAGE_CEILING_SEC", "3600"))
+SKEIN_MAX_STALL_KILLS = int(os.environ.get("VIEWER_SKEIN_MAX_STALL_KILLS", "2"))
 EDGE_LABEL_TERMS = int(os.environ.get("VIEWER_EDGE_LABEL_TERMS", "4"))
 OLLAMA_URL = os.environ["VIEWER_OLLAMA_URL"]
 EMBED_MODEL = os.environ["VIEWER_EMBED_MODEL"]
@@ -319,6 +329,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning("DB pool could not open at startup (will retry on demand): %s", e)
     get_ingest_queue().start()
+    try:
+        _skein_recover()
+    except Exception as e:
+        log.warning("skein build recovery deferred at startup: %s", e)
     maintenance = asyncio.create_task(_maintenance_loop())
     try:
         yield
@@ -1430,8 +1444,252 @@ def path(a: int, b: int, _=Depends(require_token)):
 # ─── Skein + Skry ───────────────────────────────────────────────────────────
 
 SKEIN_DIR = PROJECT.parent / "skein-kg"
-_skein_build_proc = {"proc": None, "started_at": None, "log_path": None}
+_skein_build_proc = {"proc": None, "started_at": None, "log_path": None, "build_id": None}
 _skein_build_proc_lock = threading.Lock()   # see docs/bugs/0002-skein-build-race.md
+_skein_status_lock = threading.Lock()
+_skein_monitor: dict = {"build_id": None, "stop": None, "thread": None}
+
+
+def _skein_status_path() -> Path:
+    return CACHE_DIR / "skein_build_status.json"
+
+
+def _read_skein_status() -> dict:
+    default = {"build_id": None, "pid": None, "stage": "idle", "state": "idle",
+               "running": False, "progress": 0.0, "started_at": None,
+               "finished_at": None, "stage_since": None, "stage_started_at": None,
+               "heartbeat_at": None, "heartbeat_epoch": None, "stall_kills": 0,
+               "error": None, "failure_reason": None, "log_path": None}
+    try:
+        payload = orjson.loads(_skein_status_path().read_bytes())
+        if not isinstance(payload, dict):
+            raise ValueError("status must be an object")
+        return {**default, **payload}
+    except FileNotFoundError:
+        return default
+    except Exception as exc:
+        return {**default, "stage": "status-unreadable", "state": "status-unreadable",
+                "error": str(exc)}
+
+
+def _write_skein_status(**fields) -> dict:
+    """Merge fields into the persisted skein status file (atomic write)."""
+    with _skein_status_lock:
+        st = _read_skein_status()
+        st.update(fields)
+        atomic_json(_skein_status_path(), st)
+        return st
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class _ReattachedProc:
+    """Popen-shaped handle for a skein build adopted after a viewer
+    restart: the original Popen object died with the old viewer, but the
+    build subprocess lives on under its recorded pid."""
+    def __init__(self, pid: int):
+        self.pid = pid
+    def poll(self):
+        return None if _pid_alive(self.pid) else 1
+    def kill(self):
+        import signal as _signal
+        os.kill(self.pid, _signal.SIGKILL)
+    def terminate(self):
+        import signal as _signal
+        os.kill(self.pid, _signal.SIGTERM)
+
+
+def _skein_finalize(build_id, returncode) -> None:
+    """Record a finished build. A clean failure (non-zero exit) is NOT a
+    stall kill — stall_kills is untouched; success resets it to 0,
+    mirroring graph_builder.py's completion write."""
+    st = _read_skein_status()
+    if st.get("build_id") != build_id or not st.get("running"):
+        return
+    now_iso = datetime.datetime.now().isoformat()
+    if returncode == 0:
+        _write_skein_status(running=False, state="done", stage="done", progress=1.0,
+                            finished_at=now_iso, error=None, failure_reason=None,
+                            stall_kills=0)
+        log.info("skein build done build_id=%s", build_id)
+    else:
+        _write_skein_status(running=False, state="failed", stage="failed",
+                            finished_at=now_iso,
+                            error=f"skein build exited with code {returncode}",
+                            failure_reason="exit-code")
+        log.warning("skein build failed build_id=%s rc=%s", build_id, returncode)
+
+
+def _skein_touch_heartbeat(build_id) -> None:
+    st = _read_skein_status()
+    if st.get("build_id") != build_id or not st.get("running"):
+        return
+    _write_skein_status(heartbeat_at=datetime.datetime.now().isoformat(),
+                        heartbeat_epoch=time.time())
+
+
+def _skein_supervise_loop(build_id, proc) -> None:
+    """Monitor thread: heartbeat the status file (independent of any
+    stage progress — the skein CLI is one opaque stage) while the
+    subprocess lives, then finalize its terminal state."""
+    while True:
+        try:
+            rc = proc.poll()
+        except Exception:
+            rc = None
+        if rc is not None:
+            _skein_finalize(build_id, rc)
+            return
+        try:
+            _skein_touch_heartbeat(build_id)
+        except Exception:
+            pass
+        stop = _skein_monitor.get("stop")
+        if stop is not None:
+            if stop.wait(SKEIN_HEARTBEAT_SEC):
+                return
+        else:
+            time.sleep(SKEIN_HEARTBEAT_SEC)
+
+
+def _skein_start_supervision(build_id, proc) -> None:
+    old_stop = _skein_monitor.get("stop")
+    if old_stop is not None:
+        old_stop.set()
+    stop = threading.Event()
+    thread = threading.Thread(target=_skein_supervise_loop, args=(build_id, proc),
+                              daemon=True, name="skein-build-supervisor")
+    _skein_monitor.update({"build_id": build_id, "stop": stop, "thread": thread})
+    thread.start()
+
+
+def _skein_watchdog_check(st: dict | None = None) -> dict:
+    """H5 two-tier watchdog, mirroring _watchdog_check (docs/bugs/0021)
+    with the skein path's one honest difference: the build is a single
+    opaque stage inside an external CLI, so there are no stage callbacks
+    to distinguish slow from wedged — kill authority rests SOLELY on a
+    dead heartbeat. Tier 1: heartbeat stale beyond SKEIN_STALL_AFTER_SEC
+    = dead/wedged. Tier 2: the same dead heartbeat with the stage also
+    older than SKEIN_STAGE_CEILING_SEC is reported as stuck-in-stage.
+    A LIVE heartbeat is never killed, at any stage length (0021: a
+    healthy 39m40s build was nearly lost to a false-staleness rule)."""
+    st = st if st is not None else _read_skein_status()
+    if not st.get("running"):
+        return st
+    path = _skein_status_path()
+    if not path.exists():
+        return st
+    age = time.time() - path.stat().st_mtime
+    st["status_age_seconds"] = round(age, 1)
+    stage_since = st.get("stage_since")
+    stage_age = None
+    if isinstance(stage_since, (int, float)) and stage_since > 0:
+        stage_age = time.time() - float(stage_since)
+        st["stage_age_seconds"] = round(stage_age, 1)
+    if age <= SKEIN_STALL_AFTER_SEC:
+        return st
+    if stage_age is not None and stage_age > SKEIN_STAGE_CEILING_SEC:
+        reason = (f"stage {st.get('stage')!r} ran {stage_age:.0f}s (ceiling "
+                  f"{SKEIN_STAGE_CEILING_SEC}s) with no heartbeat for {age:.0f}s "
+                  f"(threshold {SKEIN_STALL_AFTER_SEC}s) — stuck")
+    else:
+        reason = (f"no heartbeat update for {age:.0f}s "
+                  f"(threshold {SKEIN_STALL_AFTER_SEC}s) — process dead or wedged")
+    with _skein_build_proc_lock:
+        p = _skein_build_proc["proc"]
+        if p is not None and _skein_build_proc.get("build_id") == st.get("build_id"):
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    log.warning("skein build stalled (%s) — killed pid=%s", reason, p.pid)
+            except Exception as e:
+                log.warning("failed to kill stalled skein build: %s", e)
+        _skein_build_proc.update({"proc": None, "build_id": None})
+    st["running"] = False
+    st["state"] = "killed"
+    st["stage"] = "stalled"
+    st["stall_kills"] = int(st.get("stall_kills") or 0) + 1
+    st["error"] = reason + "; subprocess killed"
+    st["failure_reason"] = "stall"
+    st["finished_at"] = datetime.datetime.now().isoformat()
+    try:
+        with _skein_status_lock:
+            atomic_json(path, st)
+    except Exception:
+        pass
+    return st
+
+
+def _skein_recover() -> dict:
+    """Restart recovery: if the in-memory handle is absent but the
+    status file says a build is running, reattach by pid (the build is
+    supervised again instead of orphaned); a dead pid marks the build
+    failed with reason process-gone / viewer-restart. A clean failure
+    or a restart casualty is NOT a stall kill."""
+    st = _read_skein_status()
+    if not st.get("running"):
+        return st
+    with _skein_build_proc_lock:
+        p = _skein_build_proc["proc"]
+        if (p is not None and _skein_build_proc.get("build_id") == st.get("build_id")
+                and p.poll() is None):
+            return st
+    pid = st.get("pid")
+    if pid is not None and _pid_alive(pid):
+        proc = _ReattachedProc(int(pid))
+        with _skein_build_proc_lock:
+            _skein_build_proc.update({"proc": proc, "build_id": st.get("build_id"),
+                                      "started_at": st.get("started_at"),
+                                      "log_path": st.get("log_path")})
+        _skein_start_supervision(st.get("build_id"), proc)
+        log.info("skein build reattached after viewer restart pid=%s build_id=%s",
+                 pid, st.get("build_id"))
+        return _read_skein_status()
+    st = _write_skein_status(
+        running=False, state="failed", stage="failed",
+        finished_at=datetime.datetime.now().isoformat(),
+        failure_reason="process-gone",
+        error=("viewer-restart: skein build process "
+               f"{pid} is gone; build marked failed (process-gone)"))
+    with _skein_build_proc_lock:
+        if _skein_build_proc.get("build_id") == st.get("build_id"):
+            _skein_build_proc.update({"proc": None, "build_id": None})
+    log.warning("skein build orphan found dead pid=%s — marked failed (viewer-restart)", pid)
+    return st
+
+
+def _skein_sync_and_check() -> dict:
+    """Recover (if needed), finalize a just-exited owned build, then run
+    the watchdog. Called by the skein endpoints on every poll."""
+    st = _skein_recover()
+    with _skein_build_proc_lock:
+        p = _skein_build_proc["proc"]
+        bid = _skein_build_proc.get("build_id")
+    if p is not None and bid is not None and st.get("running") and st.get("build_id") == bid:
+        try:
+            rc = p.poll()
+        except Exception:
+            rc = None
+        if rc is not None:
+            _skein_finalize(bid, rc)
+            st = _read_skein_status()
+    return _skein_watchdog_check(st)
 
 
 def _skein_tables_exist(cur) -> bool:
@@ -1445,12 +1703,12 @@ def _skein_tables_exist(cur) -> bool:
 @app.get("/api/skein/status")
 @safely("skein_status")
 def skein_status(_=Depends(require_token)):
-    with _skein_build_proc_lock:
-        p = _skein_build_proc["proc"]
-        running = p is not None and p.poll() is None
+    build_state = _skein_sync_and_check()
+    running = bool(build_state.get("running"))
     with db_conn() as conn, conn.cursor() as cur:
         if not _skein_tables_exist(cur):
-            return orj({"built": False, "running": running, "n_entities": 0, "n_relations": 0})
+            return orj({"built": False, "running": running, "n_entities": 0,
+                        "n_relations": 0, "build_state": build_state})
         cur.execute("SELECT COUNT(*) FROM skein_entities")
         ne = cur.fetchone()[0]
         cur.execute("SELECT COUNT(*) FROM skein_relations")
@@ -1462,31 +1720,62 @@ def skein_status(_=Depends(require_token)):
         "n_entities": ne, "n_relations": nr,
         "last_build": ({"fingerprint": last[0], "finished_at": last[1].isoformat(),
                         "stats": last[2]} if last else None),
+        "build_state": build_state,
     })
 
 
 @app.post("/api/skein/build")
 @safely("skein_build")
-def skein_build(_=Depends(require_token)):
+def skein_build(force: bool = False, _=Depends(require_token)):
     import subprocess
-    log_path = LOG_DIR / f"skein_build_{int(time.time())}.log"
+    _skein_recover()
     with _skein_build_proc_lock:
         p = _skein_build_proc["proc"]
         if p is not None and p.poll() is None:
             return orj({"ok": False, "reason": "already running",
-                        "started_at": _skein_build_proc["started_at"]})
-        with open(log_path, "w") as log_file:
-            new = subprocess.Popen(
-                ["uv", "run", "skein", "build"],
-                cwd=str(SKEIN_DIR),
-                stdout=log_file, stderr=subprocess.STDOUT,
-            )
+                        "started_at": _skein_build_proc["started_at"],
+                        "build_state": _read_skein_status()})
+    # H5 loop guard (mirrors kick_off_build / docs/bugs/0021): a build
+    # lineage the watchdog has already stall-killed SKEIN_MAX_STALL_KILLS
+    # times is not respawned; a forced build (a human hand) resets it.
+    prev = _read_skein_status()
+    stall_kills = int(prev.get("stall_kills") or 0)
+    if force:
+        stall_kills = 0
+    elif stall_kills >= SKEIN_MAX_STALL_KILLS:
+        err = (f"watchdog killed {stall_kills} skein builds; automatic respawn "
+               "stopped (loop-guard, H5/docs/bugs/0021) — force a build to retry")
+        _write_skein_status(running=False, stage="loop-guard", state="loop-guard",
+                            stall_kills=stall_kills, error=err)
+        log.warning("skein build loop-guard: stall_kills=%s — not respawning", stall_kills)
+        return orj({"ok": False, "reason": "loop-guard", "stall_kills": stall_kills,
+                    "error": err, "build_state": _read_skein_status()})
+    log_path = LOG_DIR / f"skein_build_{int(time.time())}.log"
+    build_id = f"skein-{time.time_ns()}"
+    now = time.time()
+    with open(log_path, "w") as log_file:
+        new = subprocess.Popen(
+            ["uv", "run", "skein", "build"],
+            cwd=str(SKEIN_DIR),
+            stdout=log_file, stderr=subprocess.STDOUT,
+        )
+    with _skein_build_proc_lock:
         _skein_build_proc.update({
             "proc": new, "started_at": datetime.datetime.now().isoformat(),
-            "log_path": str(log_path),
+            "log_path": str(log_path), "build_id": build_id,
         })
-    log.info("started skein build pid=%s log=%s", new.pid, log_path)
-    return orj({"ok": True, "pid": new.pid, "log": str(log_path)})
+    _write_skein_status(build_id=build_id, pid=new.pid, stage="build",
+                        state="running", running=True, progress=0.0,
+                        started_at=datetime.datetime.now().isoformat(),
+                        finished_at=None, stage_since=now,
+                        stage_started_at=datetime.datetime.fromtimestamp(now).isoformat(),
+                        heartbeat_at=datetime.datetime.now().isoformat(),
+                        heartbeat_epoch=now, stall_kills=stall_kills,
+                        error=None, failure_reason=None, log_path=str(log_path))
+    _skein_start_supervision(build_id, new)
+    log.info("started skein build pid=%s log=%s build_id=%s", new.pid, log_path, build_id)
+    return orj({"ok": True, "pid": new.pid, "log": str(log_path),
+                "build_id": build_id, "build_state": _read_skein_status()})
 
 
 def _skein_fingerprint(cur) -> str | None:

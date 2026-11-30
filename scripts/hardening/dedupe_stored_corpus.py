@@ -183,13 +183,20 @@ def apply_dedupe(conn) -> dict:
         if deleted != mapped:
             raise RuntimeError(
                 f"ABORT: deleted {deleted} != mapped {mapped}")
-        # Renumber chunk_index per document, order preserved.
+        # Renumber chunk_index per document, order preserved. The
+        # UNIQUE (document_id, chunk_index) constraint forbids
+        # in-place swaps, so changed rows move via a high offset
+        # range (rn is unique per document, and no real index
+        # approaches the offset) and settle in a second pass.
         cur.execute(
-            "UPDATE chunks c SET chunk_index = r.rn FROM "
+            "UPDATE chunks c SET chunk_index = r.rn + 1000000000 FROM "
             "(SELECT id, row_number() OVER (PARTITION BY document_id "
             "ORDER BY chunk_index, id) - 1 AS rn FROM chunks) r "
             "WHERE c.id = r.id AND c.chunk_index <> r.rn")
         renumbered = cur.rowcount
+        cur.execute(
+            "UPDATE chunks SET chunk_index = chunk_index - 1000000000 "
+            "WHERE chunk_index >= 1000000000")
         after = census(cur)
         if after["distinct_hashes"] != before["distinct_hashes"]:
             raise RuntimeError(

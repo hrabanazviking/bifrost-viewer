@@ -7,9 +7,12 @@ Three pieces, all read-only against the live DB:
      keywords). Judged relevant document = the document the query was derived
      from. This is a SELF-RETRIEVAL golden set: it measures retrievability and
      serves as a regression gate. It is NOT a human-judged relevance benchmark.
-  2. Retrieval measurement at SQL level, copying the viewer's real query
-     shapes (viewer.py _keyword_hits / _hybrid_hits, ~lines 1117-1140):
-     semantic (<=> top-60), FTS (ts_rank top-60), hybrid RRF fusion (top-60).
+  2. Retrieval measurement: semantic (<=> top-60) and FTS (ts_rank top-60)
+     use the viewer's query shapes at SQL level; hybrid calls the viewer's
+     OWN composition (viewer._hybrid_hits, imported from the repo root —
+     H1: RRF fusion of semantic/keyword/title ranks + content-hash
+     dedupe) through a read-only connection factory, so the hybrid
+     numbers below ARE the viewer's numbers, not a replica.
      Metrics per path and per query kind: recall@5/10/60, precision@10, MRR.
   3. Integrity census (SQL aggregates) + extraction-fidelity proxy over the
      Skein tables (entity-name string presence in linked chunk text).
@@ -146,26 +149,23 @@ def path_fts(cur, query: str) -> list[int]:
     return dedupe_docs([r[0] for r in cur.fetchall()])
 
 
-def path_hybrid(cur, query: str, emb) -> list[int]:
-    # SQL copied from viewer.py _hybrid_hits (k=60).
-    cur.execute("""
-        WITH sem AS (
-            SELECT c.id, 1 - (c.embedding <=> %s::vector) AS sim,
-                   ROW_NUMBER() OVER (ORDER BY c.embedding <=> %s::vector) AS sem_rank
-            FROM chunks c WHERE c.embedding IS NOT NULL
-            ORDER BY c.embedding <=> %s::vector LIMIT 60
-        ), kw AS (
-            SELECT c.id,
-                   ROW_NUMBER() OVER (ORDER BY ts_rank(c.tsv, plainto_tsquery('english', %s)) DESC, c.id) AS kw_rank
-            FROM chunks c WHERE c.tsv @@ plainto_tsquery('english', %s)
-            ORDER BY ts_rank(c.tsv, plainto_tsquery('english', %s)) DESC, c.id LIMIT 60
-        )
-        SELECT c.document_id
-        FROM sem FULL OUTER JOIN kw ON sem.id = kw.id
-        JOIN chunks c ON c.id = COALESCE(sem.id, kw.id)
-        ORDER BY COALESCE(1.0/(60+sem.sem_rank), 0) + COALESCE(1.0/(60+kw.kw_rank), 0) DESC, c.id
-        LIMIT %s""", (emb, emb, emb, query, query, query, TOP_K))
-    return dedupe_docs([r[0] for r in cur.fetchall()])
+_viewer_mod = None
+
+
+def _viewer():
+    global _viewer_mod
+    if _viewer_mod is None:
+        sys.path.insert(0, str(HERE.parents[1]))  # repo root, for `import viewer`
+        import viewer as _v
+        _viewer_mod = _v
+    return _viewer_mod
+
+
+def path_hybrid(query: str, emb) -> list[int]:
+    # H1: the viewer's real composition, exercised through a read-only
+    # connection factory so this harness stays read-only against the DB.
+    hits = _viewer()._hybrid_hits(query, emb, TOP_K, conn_factory=ro_conn)
+    return dedupe_docs([h["doc_id"] for h in hits])
 
 
 def measure(golden: dict) -> dict:
@@ -176,7 +176,7 @@ def measure(golden: dict) -> dict:
             emb = ollama_embed(query)
             for path_name, docs in (("semantic", path_semantic(cur, emb)),
                                     ("fts", path_fts(cur, query)),
-                                    ("hybrid", path_hybrid(cur, query, emb))):
+                                    ("hybrid", path_hybrid(query, emb))):
                 rank = docs.index(doc_id) + 1 if doc_id in docs else None
                 rows.append({"doc_id": doc_id, "kind": kind, "path": path_name, "rank": rank,
                              "recall@5": bool(rank and rank <= 5), "recall@10": bool(rank and rank <= 10),

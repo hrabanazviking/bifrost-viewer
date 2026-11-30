@@ -1120,31 +1120,157 @@ def _keyword_hits(query: str, k: int) -> list[dict]:
         return [{"id": cid, "doc_id": did, "sim": 0.0, "score": float(score)} for cid, did, score in cur.fetchall()]
 
 
-def _hybrid_hits(query: str, embedding: list[float], k: int) -> list[dict]:
-    with db_conn() as conn, conn.cursor() as cur:
+# ─── H1: title path + result dedupe (docs/hardening/PLAN.md H1) ─────────────
+#
+# The hybrid composition in _hybrid_hits/_fuse_rrf below is the ONE
+# composition: scripts/hardening/bench_accuracy.py imports _hybrid_hits
+# from here, so harness numbers ARE viewer numbers (no divergent replica).
+#
+# Title path: chunk text rarely contains the document's title (Phase A:
+# 39/40 golden titles appear verbatim nowhere in their own chunks), so
+# documents are also matched on title alone. Matching is token
+# containment: query and title are tokenised on non-alphanumerics (so
+# filename separators split), file-extension and stopword tokens are
+# dropped, and a document matches when at least TITLE_MIN_CONTAINMENT of
+# the query's distinct tokens appear in its title (and at least two
+# tokens match, unless the query has a single token). Matched documents
+# rank by containment, then Jaccard similarity, then fewer title tokens
+# (closer match), then document id. Each matched document contributes
+# its first chunk (lowest chunk_index) with a title rank, fused by the
+# same RRF sum as the semantic/keyword ranks, scaled by
+# TITLE_RRF_WEIGHT.
+#
+# Dedupe: the fused candidate list keeps at most one chunk per distinct
+# content_hash (the stored H2 column; md5(text) fallback), keeping the
+# best-ranked copy. Dedupe runs BEFORE the top-k cut, so slots freed by
+# duplicates are filled by distinct content further down the fused list.
+
+TITLE_RRF_WEIGHT = 1.0
+# Candidate depth per ranked list (the pre-H1 depth; a 120-deep pool
+# was ablated and changed no measured number — see H1_RECORD.md).
+_CANDIDATE_LIMIT = 60
+TITLE_MATCH_LIMIT = 20
+TITLE_MIN_CONTAINMENT = 0.5
+_RRF_K = 60
+
+_TITLE_DROP_TOKENS = frozenset({
+    "md", "markdown", "json", "jsonl", "txt", "text", "yaml", "yml", "toml",
+    "py", "html", "htm", "pdf", "rst", "csv",
+    "the", "a", "an", "and", "or", "of", "to", "in", "is", "on", "for",
+})
+
+
+def _title_tokens(text: str) -> list[str]:
+    import re as _re
+    return [t for t in _re.findall(r"[a-z0-9]+", (text or "").lower())
+            if len(t) >= 2 and t not in _TITLE_DROP_TOKENS]
+
+
+def rank_title_matches(query: str, titles: list, limit: int = TITLE_MATCH_LIMIT) -> list[int]:
+    """Pure title ranker: ranked document ids whose title matches `query`.
+
+    `titles` is a list of (document_id, title) pairs. DB-free so the
+    matching rule is unit-testable in isolation."""
+    q = set(_title_tokens(query))
+    if not q:
+        return []
+    scored = []
+    for doc_id, title in titles:
+        t = set(_title_tokens(title))
+        if not t:
+            continue
+        matched = len(q & t)
+        if not matched:
+            continue
+        containment = matched / len(q)
+        if containment < TITLE_MIN_CONTAINMENT:
+            continue
+        if len(q) >= 2 and matched < 2:
+            continue
+        jaccard = matched / len(q | t)
+        scored.append((doc_id, containment, jaccard, len(t)))
+    scored.sort(key=lambda s: (-s[1], -s[2], s[3], s[0]))
+    return [doc_id for doc_id, *_ in scored[:limit]]
+
+
+def _fuse_rrf(sem: list[dict], kw: list[dict], title: list[dict], k: int) -> list[dict]:
+    """RRF fusion of ranked chunk lists + content-hash dedupe before the cut.
+
+    Each list is in rank order (rank = 1-based position). Rows carry
+    id / doc_id / sim / content_hash (a row may carry `text` instead of
+    a hash, in which case md5(text) is used). A chunk appearing in
+    several lists sums its RRF terms; the title list's term is scaled
+    by TITLE_RRF_WEIGHT. With no title rows and no duplicate hashes the
+    result is exactly the pre-H1 fusion: same scores, same order
+    (score desc, chunk id asc)."""
+    import hashlib as _hl
+    fused: dict[int, dict] = {}
+    for rows, weight in ((sem, 1.0), (kw, 1.0), (title, TITLE_RRF_WEIGHT)):
+        for rank, row in enumerate(rows, start=1):
+            entry = fused.get(row["id"])
+            if entry is None:
+                chash = row.get("content_hash")
+                if not chash and row.get("text"):
+                    chash = _hl.md5(row["text"].encode()).hexdigest()
+                entry = fused[row["id"]] = {
+                    "id": row["id"], "doc_id": row["doc_id"],
+                    "sim": float(row.get("sim") or 0.0), "score": 0.0,
+                    "_hash": chash}
+            entry["score"] += weight / (_RRF_K + rank)
+            if row.get("sim"):
+                entry["sim"] = float(row["sim"])
+    ordered = sorted(fused.values(), key=lambda e: (-e["score"], e["id"]))
+    out, seen = [], set()
+    for entry in ordered:
+        chash = entry.pop("_hash")
+        if chash is not None:
+            if chash in seen:
+                continue
+            seen.add(chash)
+        out.append(entry)
+        if len(out) >= k:
+            break
+    return out
+
+
+def _title_hits(query: str, cur) -> list[dict]:
+    """Representative (first) chunk of each title-matched document, in
+    title-rank order. The documents table is small (thousands of rows),
+    so titles are scored in Python by the pure ranker above."""
+    cur.execute("SELECT id, title FROM documents")
+    doc_ids = rank_title_matches(query, cur.fetchall())
+    if not doc_ids:
+        return []
+    cur.execute(
+        "SELECT DISTINCT ON (document_id) id, document_id, "
+        "COALESCE(content_hash, md5(text)) FROM chunks "
+        "WHERE document_id = ANY(%s) ORDER BY document_id, chunk_index",
+        (doc_ids,))
+    rep = {did: (cid, chash) for cid, did, chash in cur.fetchall()}
+    return [{"id": rep[d][0], "doc_id": d, "sim": 0.0, "content_hash": rep[d][1]}
+            for d in doc_ids if d in rep]
+
+
+def _hybrid_hits(query: str, embedding: list[float], k: int, conn_factory=None) -> list[dict]:
+    factory = conn_factory or db_conn
+    with factory() as conn, conn.cursor() as cur:
         cur.execute(
-            """
-            WITH sem AS (
-                SELECT c.id, 1 - (c.embedding <=> %s::vector) AS sim,
-                       ROW_NUMBER() OVER (ORDER BY c.embedding <=> %s::vector) AS sem_rank
-                FROM chunks c WHERE c.embedding IS NOT NULL
-                ORDER BY c.embedding <=> %s::vector LIMIT 60
-            ), kw AS (
-                SELECT c.id,
-                       ROW_NUMBER() OVER (ORDER BY ts_rank(c.tsv, plainto_tsquery('english', %s)) DESC, c.id) AS kw_rank
-                FROM chunks c WHERE c.tsv @@ plainto_tsquery('english', %s)
-                ORDER BY ts_rank(c.tsv, plainto_tsquery('english', %s)) DESC, c.id LIMIT 60
-            )
-            SELECT COALESCE(sem.id, kw.id), COALESCE(sem.sim, 0),
-                   COALESCE(1.0/(60+sem.sem_rank), 0) + COALESCE(1.0/(60+kw.kw_rank), 0) AS rrf,
-                   c.document_id
-            FROM sem FULL OUTER JOIN kw ON sem.id = kw.id
-            JOIN chunks c ON c.id = COALESCE(sem.id, kw.id)
-            ORDER BY rrf DESC, c.id LIMIT %s
-            """, (embedding, embedding, embedding, query, query, query, k),
-        )
-        return [{"id": cid, "doc_id": did, "sim": float(sim), "score": float(score)}
-                for cid, sim, score, did in cur.fetchall()]
+            "SELECT c.id, c.document_id, 1 - (c.embedding <=> %s::vector), "
+            "COALESCE(c.content_hash, md5(c.text)) FROM chunks c "
+            "WHERE c.embedding IS NOT NULL "
+            "ORDER BY c.embedding <=> %s::vector LIMIT %s",
+            (embedding, embedding, _CANDIDATE_LIMIT))
+        sem = [{"id": cid, "doc_id": did, "sim": float(sim), "content_hash": chash}
+               for cid, did, sim, chash in cur.fetchall()]
+        cur.execute(
+            "SELECT c.id, c.document_id, COALESCE(c.content_hash, md5(c.text)) "
+            "FROM chunks c WHERE c.tsv @@ plainto_tsquery('english', %s) "
+            "ORDER BY ts_rank(c.tsv, plainto_tsquery('english', %s)) DESC, c.id LIMIT %s",
+            (query, query, _CANDIDATE_LIMIT))
+        kw = [{"id": cid, "doc_id": did, "sim": 0.0, "content_hash": chash}
+              for cid, did, chash in cur.fetchall()]
+        title = _title_hits(query, cur)
+    return _fuse_rrf(sem, kw, title, k)
 
 
 @app.get("/api/search")

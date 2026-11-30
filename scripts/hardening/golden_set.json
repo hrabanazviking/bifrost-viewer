@@ -1,0 +1,766 @@
+{
+ "seed": 20261130,
+ "method": "self-retrieval golden set: queries derived from the judged document itself (title, verbatim 8-word phrase from a middle chunk, top keywords from title+first chunk). Measures retrievability / regression gate, NOT human-judged relevance.",
+ "documents": [
+  {
+   "doc_id": 6,
+   "source": "/home/volmarr/ai/ingest/inbox/9th_century_viking_pleasure_bondmaids_report.md",
+   "title": "9th_century_viking_pleasure_bondmaids_report.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "9th_century_viking_pleasure_bondmaids_report.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "someone other than their owner the killer owed"
+    },
+    {
+     "kind": "keywords",
+     "query": "their they viking century report complex"
+    }
+   ]
+  },
+  {
+   "doc_id": 932,
+   "source": "/home/volmarr/ai/ingest/inbox/16_Mythic_Synthesis_Continuous_Integration.md",
+   "title": "16_Mythic_Synthesis_Continuous_Integration.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "16_Mythic_Synthesis_Continuous_Integration.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "spaces yet remaining perfectly mathematically stable provably aligned"
+    },
+    {
+     "kind": "keywords",
+     "query": "continuous integration mythic synthesis ember through"
+    }
+   ]
+  },
+  {
+   "doc_id": 1441,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-unsafeideas-post-356-cccddf1e.md",
+   "title": "blog-unsafeideas-post-356-cccddf1e.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-unsafeideas-post-356-cccddf1e.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "have the constitutional right to Observe law enforcement"
+    },
+    {
+     "kind": "keywords",
+     "query": "blog post resistance unsafeideas cccddf1e community"
+    }
+   ]
+  },
+  {
+   "doc_id": 4662,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-14f70dd932-6f51c837.md",
+   "title": "gh-14f70dd932-6f51c837.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-14f70dd932-6f51c837.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "GEMM pair workgroup 256 64 moved together so"
+    },
+    {
+     "kind": "keywords",
+     "query": "aesir roadmap team wave 14f70dd932 6f51c837"
+    }
+   ]
+  },
+  {
+   "doc_id": 1352,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-unsafeideas-post-210-aa747221.md",
+   "title": "blog-unsafeideas-post-210-aa747221.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-unsafeideas-post-210-aa747221.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "cause they re the symptom The West is"
+    },
+    {
+     "kind": "keywords",
+     "query": "clowns woke they spiritual blog post"
+    }
+   ]
+  },
+  {
+   "doc_id": 2424,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-ca98f279b8-d03218ce.md",
+   "title": "gh-ca98f279b8-d03218ce.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-ca98f279b8-d03218ce.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "platform boundary Samverk runs on Linux Windows and"
+    },
+    {
+     "kind": "keywords",
+     "query": "samverk ca98f279b8 d03218ce threat model research"
+    }
+   ]
+  },
+  {
+   "doc_id": 3912,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-427fc2d62e-f7f63c17.md",
+   "title": "gh-427fc2d62e-f7f63c17.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-427fc2d62e-f7f63c17.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "VARS D3P fd chardev socket id ser0 path"
+    },
+    {
+     "kind": "keywords",
+     "query": "427fc2d62e f7f63c17 sliced3 probe json hrabanazviking"
+    }
+   ]
+  },
+  {
+   "doc_id": 3680,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-8f9eacec60-335d7e20.md",
+   "title": "gh-8f9eacec60-335d7e20.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-8f9eacec60-335d7e20.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "intentionally failing test Implementation Phases Phase 1 Propagation"
+    },
+    {
+     "kind": "keywords",
+     "query": "fail test task audit tests 8f9eacec60"
+    }
+   ]
+  },
+  {
+   "doc_id": 2939,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-fbff5c6134-6e597c62.md",
+   "title": "gh-fbff5c6134-6e597c62.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-fbff5c6134-6e597c62.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "restored six job matrix can validate main CI"
+    },
+    {
+     "kind": "keywords",
+     "query": "windows main github desktop pull mythic"
+    }
+   ]
+  },
+  {
+   "doc_id": 4921,
+   "source": "/home/volmarr/ai/ingest/inbox/failed/gh-603fa84646-5e956f81.md",
+   "title": "gh-603fa84646-5e956f81.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-603fa84646-5e956f81.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "schema runmal p043 activation inspection v1 No books"
+    },
+    {
+     "kind": "keywords",
+     "query": "inspector overview chat 2026 runmal 603fa84646"
+    }
+   ]
+  },
+  {
+   "doc_id": 5250,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-b8b075318b-945007d9.md",
+   "title": "gh-b8b075318b-945007d9.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-b8b075318b-945007d9.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "test p118 vision template variable py 17 tests"
+    },
+    {
+     "kind": "keywords",
+     "query": "vision last 2026 description part runmal"
+    }
+   ]
+  },
+  {
+   "doc_id": 168,
+   "source": "/home/volmarr/ai/ingest/inbox/17_local_model_integration.md",
+   "title": "17_local_model_integration.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "17_local_model_integration.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "chunk choices 0 delta content if delta yield"
+    },
+    {
+     "kind": "keywords",
+     "query": "local model litellm integration ollama openai"
+    }
+   ]
+  },
+  {
+   "doc_id": 2699,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-00ea2a740f-a775fae9.md",
+   "title": "gh-00ea2a740f-a775fae9.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-00ea2a740f-a775fae9.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "motto designs that are used by a Contributor"
+    },
+    {
+     "kind": "keywords",
+     "query": "license open 00ea2a740f a775fae9 00legal reference"
+    }
+   ]
+  },
+  {
+   "doc_id": 4711,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-9c6371ddb2-3b4cf633.md",
+   "title": "gh-9c6371ddb2-3b4cf633.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-9c6371ddb2-3b4cf633.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "js never calls the persistent transcript road No"
+    },
+    {
+     "kind": "keywords",
+     "query": "group view assistant 2026 slice reasoning"
+    }
+   ]
+  },
+  {
+   "doc_id": 1702,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-heathenism-page-2133462167-90ced92a.md",
+   "title": "blog-heathenism-page-2133462167-90ced92a.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-heathenism-page-2133462167-90ced92a.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "opensource AI Pagan Elders personal sovereignty politics Prayers"
+    },
+    {
+     "kind": "keywords",
+     "query": "norse blog heathenism paganism well wicca"
+    }
+   ]
+  },
+  {
+   "doc_id": 4808,
+   "source": "/home/volmarr/ai/ingest/inbox/failed/gh-0bfe479716-7a3c01da.md",
+   "title": "gh-0bfe479716-7a3c01da.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-0bfe479716-7a3c01da.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "in the echo AND discarded prompt manager disabled"
+    },
+    {
+     "kind": "keywords",
+     "query": "instructions history post position data 2026"
+    }
+   ]
+  },
+  {
+   "doc_id": 4047,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-b101bc70e8-e26a4a01.md",
+   "title": "gh-b101bc70e8-e26a4a01.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-b101bc70e8-e26a4a01.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "land in slice order at the struct's end"
+    },
+    {
+     "kind": "keywords",
+     "query": "decision ledger roadmap open entry mimiralloc"
+    }
+   ]
+  },
+  {
+   "doc_id": 1487,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-373c6bd712-09429dc7.md",
+   "title": "gh-373c6bd712-09429dc7.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-373c6bd712-09429dc7.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "need rewriting to relative assets uuid jpg in"
+    },
+    {
+     "kind": "keywords",
+     "query": "runa task file agent bootstrap 373c6bd712"
+    }
+   ]
+  },
+  {
+   "doc_id": 128,
+   "source": "/home/volmarr/ai/ingest/inbox/Report by Runa Gridweaver Freyjasdottir on how to implement the emotional engine model into NorseSagaEngine.md",
+   "title": "Report by Runa Gridweaver Freyjasdottir on how to implement the emotional engine model into NorseSagaEngine.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "Report by Runa Gridweaver Freyjasdottir on how to implement the emotional engine model into NorseSagaEngine.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "val getattr self state channel return val self"
+    },
+    {
+     "kind": "keywords",
+     "query": "engine emotional report runa gridweaver freyjasdottir"
+    }
+   ]
+  },
+  {
+   "doc_id": 237,
+   "source": "/home/volmarr/ai/ingest/inbox/21-multiprocessing-deep-dive.md",
+   "title": "21-multiprocessing-deep-dive.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "21-multiprocessing-deep-dive.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "docs ray io Distributed task actor framework scales"
+    },
+    {
+     "kind": "keywords",
+     "query": "multiprocessing spawn deep dive start fork"
+    }
+   ]
+  },
+  {
+   "doc_id": 1855,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-heathenism-post-c007396b196c5740-737715ff.md",
+   "title": "blog-heathenism-post-c007396b196c5740-737715ff.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-heathenism-post-c007396b196c5740-737715ff.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "0000 Updated Sat 08 Aug 2026 02 54"
+    },
+    {
+     "kind": "keywords",
+     "query": "blog heathenism post c007396b196c5740 737715ff 2026"
+    }
+   ]
+  },
+  {
+   "doc_id": 2505,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-461db938f8-29827f2c.md",
+   "title": "gh-461db938f8-29827f2c.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-461db938f8-29827f2c.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "in hour 0 final 22 18 MB huginn"
+    },
+    {
+     "kind": "keywords",
+     "query": "ravens roadmap huginn muninn repo keeper"
+    }
+   ]
+  },
+  {
+   "doc_id": 4742,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-5deaa46f45-25defa5f.md",
+   "title": "gh-5deaa46f45-25defa5f.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-5deaa46f45-25defa5f.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "raises ExpressionError and is never silently reset Limits"
+    },
+    {
+     "kind": "keywords",
+     "query": "chat expression plugin sprite runmal expressions"
+    }
+   ]
+  },
+  {
+   "doc_id": 529,
+   "source": "/home/volmarr/ai/ingest/inbox/30_THE_DIVERGENCE_OF_PHILOSOPHIES.md",
+   "title": "30_THE_DIVERGENCE_OF_PHILOSOPHIES.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "30_THE_DIVERGENCE_OF_PHILOSOPHIES.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "happens The two projects' founders started with different"
+    },
+    {
+     "kind": "keywords",
+     "query": "divergence philosophies premise should operator sovereign"
+    }
+   ]
+  },
+  {
+   "doc_id": 4577,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-d947f6a67c-a8d284b2.md",
+   "title": "gh-d947f6a67c-a8d284b2.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-d947f6a67c-a8d284b2.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "249 181 74 7204 682cb5f9 6884f5f8 12 560"
+    },
+    {
+     "kind": "keywords",
+     "query": "centre shared pairs side byte acts"
+    }
+   ]
+  },
+  {
+   "doc_id": 4479,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-29074af541-b92c4325.md",
+   "title": "gh-29074af541-b92c4325.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-29074af541-b92c4325.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "by this integration Installed Hailo system stack Package"
+    },
+    {
+     "kind": "keywords",
+     "query": "29074af541 b92c4325 https path uses mojo"
+    }
+   ]
+  },
+  {
+   "doc_id": 754,
+   "source": "/home/volmarr/ai/ingest/inbox/08_The_Mythic_Horizon.md",
+   "title": "08_The_Mythic_Horizon.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "08_The_Mythic_Horizon.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "translated into dense vector embeddings When you ask"
+    },
+    {
+     "kind": "keywords",
+     "query": "mythic horizon what project ember silicon"
+    }
+   ]
+  },
+  {
+   "doc_id": 1471,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-cbffbfd925-62015fe9.md",
+   "title": "gh-cbffbfd925-62015fe9.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-cbffbfd925-62015fe9.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "Rumors need not remain identical to their origin"
+    },
+    {
+     "kind": "keywords",
+     "query": "person memory source knowledge killed fact"
+    }
+   ]
+  },
+  {
+   "doc_id": 188,
+   "source": "/home/volmarr/ai/ingest/inbox/PersonaCompilerSpec.md",
+   "title": "PersonaCompilerSpec.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "PersonaCompilerSpec.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "450 14b class target tokens 450 to 700"
+    },
+    {
+     "kind": "keywords",
+     "query": "description persona packet personacompilerspec compiler what"
+    }
+   ]
+  },
+  {
+   "doc_id": 1087,
+   "source": "/home/volmarr/ai/ingest/inbox/04_Neural_State_Synchronization_Protocol.md",
+   "title": "04_Neural_State_Synchronization_Protocol.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "04_Neural_State_Synchronization_Protocol.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "10 KB Phone Phone Apply Delta KV 01"
+    },
+    {
+     "kind": "keywords",
+     "query": "state neural cache synchronization protocol must"
+    }
+   ]
+  },
+  {
+   "doc_id": 2041,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-heathenism-post-93c7dd722be23bb7-1441d439.md",
+   "title": "blog-heathenism-post-93c7dd722be23bb7-1441d439.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-heathenism-post-93c7dd722be23bb7-1441d439.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "volmarrsheathenism com Author Volmarr Published Thu 18 Jul"
+    },
+    {
+     "kind": "keywords",
+     "query": "blog heathenism post 93c7dd722be23bb7 1441d439 2024"
+    }
+   ]
+  },
+  {
+   "doc_id": 744,
+   "source": "/home/volmarr/ai/ingest/inbox/49_COMPETITIVE_LANDSCAPE.md",
+   "title": "49_COMPETITIVE_LANDSCAPE.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "49_COMPETITIVE_LANDSCAPE.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "ember core in real time context int Optional"
+    },
+    {
+     "kind": "keywords",
+     "query": "competitive landscape agent competitor sovereign cron"
+    }
+   ]
+  },
+  {
+   "doc_id": 5132,
+   "source": "/home/volmarr/ai/ingest/inbox/failed/gh-f5f4bca089-a0adc3c7.md",
+   "title": "gh-f5f4bca089-a0adc3c7.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-f5f4bca089-a0adc3c7.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "shown before merging never discovered by merging S"
+    },
+    {
+     "kind": "keywords",
+     "query": "2026 keeper banked team part gate"
+    }
+   ]
+  },
+  {
+   "doc_id": 5842,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-0e47a2a213-854ff92b.md",
+   "title": "gh-0e47a2a213-854ff92b.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-0e47a2a213-854ff92b.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "refused Two seats acting at once resolve through"
+    },
+    {
+     "kind": "keywords",
+     "query": "table service engine 0e47a2a213 854ff92b note"
+    }
+   ]
+  },
+  {
+   "doc_id": 2500,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-cbcda706de-afd0c5dd.md",
+   "title": "gh-cbcda706de-afd0c5dd.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-cbcda706de-afd0c5dd.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "index idx terms term doc terms CREATE INDEX"
+    },
+    {
+     "kind": "keywords",
+     "query": "null text table terms term create"
+    }
+   ]
+  },
+  {
+   "doc_id": 798,
+   "source": "/home/volmarr/ai/ingest/inbox/01_Project_Ember_Genesis_Architecture.md",
+   "title": "01_Project_Ember_Genesis_Architecture.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "01_Project_Ember_Genesis_Architecture.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "them through the gRPC stream Node Gamma receives"
+    },
+    {
+     "kind": "keywords",
+     "query": "project ember architecture genesis cortex mesh"
+    }
+   ]
+  },
+  {
+   "doc_id": 2108,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-heathenism-post-c61fcb9b384d19f5-b57662f3.md",
+   "title": "blog-heathenism-post-c61fcb9b384d19f5-b57662f3.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-heathenism-post-c61fcb9b384d19f5-b57662f3.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "start of a new season Eostre Goddess of"
+    },
+    {
+     "kind": "keywords",
+     "query": "your spring goddess eostre blog bringing"
+    }
+   ]
+  },
+  {
+   "doc_id": 3099,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-ac9ac584f2-8a6d7a0d.md",
+   "title": "gh-ac9ac584f2-8a6d7a0d.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-ac9ac584f2-8a6d7a0d.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "item c no deadlock no leaked lock on"
+    },
+    {
+     "kind": "keywords",
+     "query": "mimir core ac9ac584f2 8a6d7a0d section audit"
+    }
+   ]
+  },
+  {
+   "doc_id": 1977,
+   "source": "/home/volmarr/ai/ingest/inbox/blog-heathenism-post-2885-86a2cd6d.md",
+   "title": "blog-heathenism-post-2885-86a2cd6d.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "blog-heathenism-post-2885-86a2cd6d.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "21 0000 Type post blog id 2885 ingested"
+    },
+    {
+     "kind": "keywords",
+     "query": "blog 2885 heathenism post 86a2cd6d 2026"
+    }
+   ]
+  },
+  {
+   "doc_id": 5500,
+   "source": "/home/volmarr/ai/ingest/inbox/gh-99e569d825-0cb2b2f1.md",
+   "title": "gh-99e569d825-0cb2b2f1.md",
+   "queries": [
+    {
+     "kind": "title",
+     "query": "gh-99e569d825-0cb2b2f1.md"
+    },
+    {
+     "kind": "phrase",
+     "query": "tests Wave 2 Forge 6e594cc Forge Skepja terminal"
+    },
+    {
+     "kind": "keywords",
+     "query": "task senses 99e569d825 0cb2b2f1 heretic more"
+    }
+   ]
+  }
+ ]
+}

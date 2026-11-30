@@ -26,6 +26,9 @@ security/ingest.env
 credentials.json
 credentials.*
 *secret*
+# S-017: capability-interface SOURCE only (no values; tests use fake canaries)
+!scripts/secret_source.py
+!tests/test_secret_source.py
 *.token
 intake.token
 .vault_key

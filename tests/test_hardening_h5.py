@@ -225,3 +225,29 @@ def test_supervisor_thread_heartbeats_and_finalizes(monkeypatch, skein_env):
         time.sleep(0.05)
         st = viewer._read_skein_status()
     assert st["state"] == "done" and st["stall_kills"] == 0
+
+
+# (vi) owned-build exit race: an endpoint poll between the child's exit
+# and the supervisor thread's finalize must record the TRUE terminal
+# state, never the restart-orphan failure.
+
+def test_owned_build_that_just_exited_finalizes_done(monkeypatch, skein_env):
+    _write_status(skein_env, pid=424_242)
+    viewer._skein_build_proc.update({"proc": FakeProc(rc=0), "build_id": "skein-test"})
+    st = viewer._skein_recover()
+    assert st["running"] is False
+    assert st["state"] == "done"
+    assert st["failure_reason"] is None
+    assert st["error"] is None
+    assert st["stall_kills"] == 0
+
+
+def test_owned_build_that_failed_finalizes_with_exit_code(monkeypatch, skein_env):
+    _write_status(skein_env, pid=424_242, stall_kills=1)
+    viewer._skein_build_proc.update({"proc": FakeProc(rc=3), "build_id": "skein-test"})
+    st = viewer._skein_recover()
+    assert st["running"] is False
+    assert st["state"] == "failed"
+    assert st["failure_reason"] == "exit-code"
+    assert "code 3" in st["error"]
+    assert st["stall_kills"] == 1  # a clean failure is not a stall kill

@@ -1675,15 +1675,33 @@ def _skein_recover() -> dict:
     status file says a build is running, reattach by pid (the build is
     supervised again instead of orphaned); a dead pid marks the build
     failed with reason process-gone / viewer-restart. A clean failure
-    or a restart casualty is NOT a stall kill."""
+    or a restart casualty is NOT a stall kill. An OWNED handle whose
+    process has just exited is finalized with its real exit code —
+    it is not an orphan (this race otherwise flipped successful
+    builds to failed/process-gone when an endpoint poll landed
+    between the child's exit and the supervisor's finalize)."""
     st = _read_skein_status()
     if not st.get("running"):
         return st
     with _skein_build_proc_lock:
         p = _skein_build_proc["proc"]
-        if (p is not None and _skein_build_proc.get("build_id") == st.get("build_id")
-                and p.poll() is None):
-            return st
+        owned = (p is not None
+                 and _skein_build_proc.get("build_id") == st.get("build_id"))
+        rc = None
+        if owned:
+            try:
+                rc = p.poll()
+            except Exception:
+                return st  # cannot tell; the supervisor thread will
+    if owned:
+        if rc is None:
+            return st  # owned and still running
+        # Owned build that just exited, not yet finalized by the
+        # supervisor thread: record its TRUE terminal state. It is
+        # NOT a restart orphan — the orphan path below is only for
+        # builds whose handle this process never held (or lost).
+        _skein_finalize(st.get("build_id"), rc)
+        return _read_skein_status()
     pid = st.get("pid")
     if pid is not None and _pid_alive(pid):
         proc = _ReattachedProc(int(pid))

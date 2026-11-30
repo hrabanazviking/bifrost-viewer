@@ -34,7 +34,15 @@ POST /api/admin/ingest/jobs/{job_id}/retry  bounded owner retry of retained fail
 GET  /api/gpu                       nvidia-smi snapshot (cached 1.5 s)
 GET  /api/kg/status                 legacy llama-per-chunk batch progress (kept for comparison)
 GET  /api/backups                   S-002 vault list; POST starts a manual full backup
+GET  /api/backups/status            S-002 in-flight backup job state
+POST /api/backups/{name}/verify     re-hash a vault against its manifest
 GET  /api/backups/{name}/restore-preview  read-only restore preview (scratch target only)
+GET  /api/jobs                      S-003 durable job list; POST creates from a stage plan
+GET  /api/jobs/{id}                 truthful job status + progress + checkpoint summary
+GET  /api/jobs/{id}/stages          per-stage progress for a durable job
+GET  /api/jobs/{id}/events          event-taxonomy history for a durable job
+POST /api/jobs/{id}/run             start or resume a durable job in background
+POST /api/jobs/{id}/publish         publish a staged (completed) durable job
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -70,7 +78,7 @@ import numpy as np
 import orjson
 import psycopg
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1573,6 +1581,122 @@ def backups_verify(name: str, _=Depends(require_token)):
 def backups_restore_preview(name: str, _=Depends(require_token)):
     lib = _backup_lib()
     return orj(lib.restore_preview(_vault_dir(name)))
+
+
+# ─── durable jobs (roadmap S-003, Phase 2) ─────────────────────────────
+# Durable job store + status endpoints over scripts/job_store.py (SQLite
+# WAL orchestration DB; never the live knowledge Postgres). v1 endpoints
+# above are preserved unchanged.
+
+_job_store_cache: dict = {}
+_job_store_lock = threading.Lock()
+
+
+_jobs_lib_cache: dict = {}
+
+
+def _jobs_lib():
+    # Cached: a single module instance, so JobError identity is stable
+    # between the store and the endpoint error handlers.
+    if "module" not in _jobs_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "job_store", PROJECT / "scripts" / "job_store.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _jobs_lib_cache["module"] = module
+    return _jobs_lib_cache["module"]
+
+
+def _job_store():
+    lib = _jobs_lib()
+    path = str(lib.resolve_jobs_db_path())
+    with _job_store_lock:
+        cached = _job_store_cache.get("store")
+        if cached is not None and _job_store_cache.get("path") == path:
+            return cached
+        if cached is not None:
+            cached.close()
+        store = lib.JobStore(path)
+        _job_store_cache.update({"store": store, "path": path})
+        return store
+
+
+def _job_or_404(job_id: str):
+    lib = _jobs_lib()
+    try:
+        return _job_store().get_job(job_id)
+    except lib.JobError as exc:
+        raise HTTPException(404, detail=f"{exc.code}: {exc.message}") from None
+
+
+@app.get("/api/jobs")
+@safely("jobs_list")
+def jobs_list(limit: int = 50, offset: int = 0, _=Depends(require_token)):
+    return orj(_job_store().list_jobs(limit=limit, offset=offset))
+
+
+@app.post("/api/jobs")
+@safely("jobs_create")
+def jobs_create(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _jobs_lib()
+    try:
+        job = _job_store().create_job(payload)
+    except lib.JobError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    return orj(job)
+
+
+@app.get("/api/jobs/{job_id}")
+@safely("jobs_get")
+def jobs_get(job_id: str, _=Depends(require_token)):
+    return orj(_job_or_404(job_id))
+
+
+@app.get("/api/jobs/{job_id}/stages")
+@safely("jobs_stages")
+def jobs_stages(job_id: str, _=Depends(require_token)):
+    _job_or_404(job_id)
+    return orj({"job_id": job_id, "stages": _job_store().list_stages(job_id)})
+
+
+@app.get("/api/jobs/{job_id}/events")
+@safely("jobs_events")
+def jobs_events(job_id: str, _=Depends(require_token)):
+    _job_or_404(job_id)
+    return orj({"job_id": job_id, "events": _job_store().list_events(job_id)})
+
+
+@app.post("/api/jobs/{job_id}/run")
+@safely("jobs_run")
+def jobs_run(job_id: str, _=Depends(require_token)):
+    _job_or_404(job_id)
+    lib = _jobs_lib()
+    store = _job_store()
+    store.recover_expired_leases()
+    def _work():
+        try:
+            lib.JobExecutor(store).run_job(job_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job run failed: %s", exc)
+    threading.Thread(target=_work, daemon=True, name="bifrost-job").start()
+    return orj({"started": True, "job_id": job_id})
+
+
+@app.post("/api/jobs/{job_id}/publish")
+@safely("jobs_publish")
+def jobs_publish(job_id: str, _=Depends(require_token)):
+    _job_or_404(job_id)
+    lib = _jobs_lib()
+    try:
+        return orj(lib.JobExecutor(_job_store()).publish(job_id))
+    except lib.JobError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+
+
+@app.get("/jobs")
+def jobs_page():
+    return FileResponse(PROJECT / "static" / "jobs.html")
 
 
 @app.get("/backups")

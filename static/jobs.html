@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bifröst — Durable Jobs</title>
+<link rel="stylesheet" href="/static/security.css">
+</head>
+<body>
+<main>
+<h1>Durable Jobs</h1>
+<p id="status" role="status">Loading…</p>
+<p>Durable job engine (roadmap S-003): jobs live in a local SQLite
+ledger with WAL, survive restarts, checkpoint after every unit, and
+resume without re-running completed units. <em>Staged</em> means
+completed but not yet published.</p>
+<p><button id="refresh" type="button">Refresh list</button></p>
+<section id="jobs"></section>
+<pre id="detail"></pre>
+</main>
+<script src="/static/jobs.js"></script>
+</body>
+</html>

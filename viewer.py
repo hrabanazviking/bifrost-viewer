@@ -68,6 +68,12 @@ GET  /api/workspace/drafts/{draft_id}/source-check  S-012 verify source unchange
 POST /api/workspace/drafts/{draft_id}/publish  S-012 publish via versioned Ingest payload (authorized only)
 GET  /api/libreoffice/status        S-013 LibreOffice probe (soffice version + UNO import status)
 POST /api/libreoffice/convert       S-013 sandboxed headless conversion of a workspace draft revision (macros disabled, timeout enforced)
+GET  /api/google/status             S-014 Google bridge status (not_configured wizard state, connections, scope tradeoff)
+GET  /api/google/connect            S-014 begin per-user OAuth (PKCE authorization URL) or report not_configured
+POST /api/google/callback           S-014 OAuth code exchange (token stored mode 0600, outside the repo)
+POST /api/google/disconnect         S-014 revoke + drop a Google connection
+GET  /api/google/files              S-014 paginated Drive browse with q filters
+POST /api/google/import             S-014 picker import (selection + dry_run flag; unchanged revisions are no-ops)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -2490,6 +2496,133 @@ def libreoffice_convert(payload: dict = Body(...), _=Depends(require_token)):
     finally:
         import shutil as _sh
         _sh.rmtree(tmp, ignore_errors=True)
+
+
+
+# --- Google Drive bridge (roadmap S-014, Phase 7; sections 10.1-10.4 + 19 S-014) ---
+# Per-user OAuth (PKCE) + read-only picker import over scripts/google_bridge.py.
+# Credentials live outside the repo (env-configured paths, token file mode
+# 0600); no endpoint ever returns a token value or an account email.
+
+_google_lib_cache: dict = {}
+_google_bridge_cache: dict = {}
+_google_bridge_lock = threading.Lock()
+
+
+def _google_lib():
+    if "module" not in _google_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "google_bridge", PROJECT / "scripts" / "google_bridge.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _google_lib_cache["module"] = module
+    return _google_lib_cache["module"]
+
+
+def _google_bridge():
+    lib = _google_lib()
+    key = (str(lib.resolve_client_secrets_path() or ""),
+           str(lib.resolve_token_store_path()),
+           str(lib.resolve_google_db_path()),
+           lib.api_base(), lib.oauth_base())
+    with _google_bridge_lock:
+        cached = _google_bridge_cache.get("bridge")
+        if cached is not None and _google_bridge_cache.get("key") == key:
+            return cached
+        if cached is not None:
+            cached.store.close()
+        bridge = lib.GoogleBridge()
+        _google_bridge_cache.update({"bridge": bridge, "key": key})
+        return bridge
+
+
+def _google_http(exc) -> HTTPException:
+    status = 404 if exc.code in ("connection_not_found", "http_404") else 401 if exc.code in ("token_revoked", "token_expired", "not_connected") else 403 if exc.code == "http_403" else 400
+    return HTTPException(status, detail=f"{exc.code}: {exc.message}")
+
+
+@app.get("/api/google/status")
+@safely("google_status")
+def google_status(_=Depends(require_token)):
+    return orj(_google_bridge().status())
+
+
+@app.get("/api/google/connect")
+@safely("google_connect")
+def google_connect(broad: int = 0, label: str = None, _=Depends(require_token)):
+    lib = _google_lib()
+    bridge = _google_bridge()
+    if not bridge.configured():
+        return orj(bridge.status())
+    try:
+        auth = bridge.authorization_url(broad=bool(broad), label=label)
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj({"status": "authorization_required", **auth})
+
+
+@app.post("/api/google/callback")
+@safely("google_callback")
+def google_callback(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    try:
+        conn = _google_bridge().exchange_code(payload.get("code") or "",
+                                              payload.get("state") or "")
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj({"connection": conn, **conn})
+
+
+@app.post("/api/google/disconnect")
+@safely("google_disconnect")
+def google_disconnect(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: disconnect needs connection_id")
+    try:
+        out = _google_bridge().disconnect(payload["connection_id"])
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(out)
+
+
+@app.get("/api/google/files")
+@safely("google_files")
+def google_files(connection_id: str, name_contains: str = None,
+                 mime_type: str = None, modified_after: str = None,
+                 parent: str = None, page_size: int = 100,
+                 _=Depends(require_token)):
+    lib = _google_lib()
+    q = lib.build_q(name_contains=name_contains, mime_type=mime_type,
+                    modified_after=modified_after, parent=parent)
+    try:
+        files = _google_bridge().list_files(connection_id, q=q,
+                                            page_size=int(page_size))
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj({"files": files, "count": len(files)})
+
+
+@app.post("/api/google/import")
+@safely("google_import")
+def google_import(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: import needs connection_id")
+    try:
+        result = _google_bridge().import_selection(
+            payload["connection_id"],
+            file_ids=payload.get("file_ids"), folder_ids=payload.get("folder_ids"),
+            recursive=payload.get("recursive") is not False,
+            dry_run=payload.get("dry_run") is True,
+            export_format=payload.get("export_format"))
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(result)
 
 
 @app.get("/watchtower")

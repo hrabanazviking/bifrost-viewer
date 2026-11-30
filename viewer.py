@@ -43,6 +43,9 @@ GET  /api/jobs/{id}/stages          per-stage progress for a durable job
 GET  /api/jobs/{id}/events          event-taxonomy history for a durable job
 POST /api/jobs/{id}/run             start or resume a durable job in background
 POST /api/jobs/{id}/publish         publish a staged (completed) durable job
+POST /api/jobs/{id}/pause           S-006 pause now / after_stage (truthful, worker-stopped)
+POST /api/jobs/{id}/resume          S-006 resume a paused job (stale-plan checked)
+GET  /api/quiet                     S-006 quiet-mode state; POST engages/disengages it
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -1692,6 +1695,80 @@ def jobs_publish(job_id: str, _=Depends(require_token)):
         return orj(lib.JobExecutor(_job_store()).publish(job_id))
     except lib.JobError as exc:
         raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+
+
+@app.post("/api/jobs/{job_id}/pause")
+@safely("jobs_pause")
+def jobs_pause(job_id: str, payload: dict = Body(default={}),
+               _=Depends(require_token)):
+    _job_or_404(job_id)
+    lib = _jobs_lib()
+    store = _job_store()
+    mode = (payload or {}).get("mode", "now")
+    timeout_s = min(float((payload or {}).get("timeout_s", 5)), 30.0)
+    try:
+        if mode == "emergency":
+            lib.JobExecutor(store).emergency_stop(job_id)
+        else:
+            store.request_pause(job_id, mode)
+    except lib.JobError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    deadline = time.time() + timeout_s
+    job = store.get_job(job_id)
+    while job["state"] == "pausing" and time.time() < deadline:
+        time.sleep(0.05)
+        job = store.get_job(job_id)
+    return orj({**job, "pause_timed_out": job["state"] == "pausing"})
+
+
+@app.post("/api/jobs/{job_id}/resume")
+@safely("jobs_resume")
+def jobs_resume(job_id: str, payload: dict = Body(default={}),
+                _=Depends(require_token)):
+    _job_or_404(job_id)
+    lib = _jobs_lib()
+    store = _job_store()
+    expected = (payload or {}).get("expected_fingerprint")
+    try:
+        store.verify_resume(job_id, expected)  # stale plans refused synchronously
+    except lib.JobError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    def _work():
+        try:
+            lib.JobExecutor(store).resume_job(job_id, expected)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job resume failed: %s", exc)
+    threading.Thread(target=_work, daemon=True, name="bifrost-job-resume").start()
+    return orj({"started": True, "job_id": job_id})
+
+
+@app.get("/api/quiet")
+@safely("quiet_get")
+def quiet_get(_=Depends(require_token)):
+    return orj(_job_store().get_quiet())
+
+
+@app.post("/api/quiet")
+@safely("quiet_set")
+def quiet_set(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _jobs_lib()
+    store = _job_store()
+    enabled = bool(payload.get("enabled", False))
+    validation = None
+    if enabled:
+        # Real VRAM validation on engage, measured on this machine.
+        validation = lib.validate_vram_release(
+            lib.RealVramProbe(ollama_url=OLLAMA_URL))
+    try:
+        state = store.set_quiet(
+            enabled=enabled,
+            resume_mode=payload.get("resume_mode", "manual"),
+            window_start=payload.get("window_start"),
+            window_end=payload.get("window_end"),
+            validation=validation)
+    except lib.JobError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    return orj(state)
 
 
 @app.get("/jobs")

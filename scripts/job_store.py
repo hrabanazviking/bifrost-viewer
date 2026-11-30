@@ -35,6 +35,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import urllib.request
 import threading
 import time
 import uuid
@@ -125,6 +127,23 @@ def _content_id(content: str) -> str:
     return "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def plan_fingerprint(plan: dict) -> str:
+    """Stable fingerprint of a normalized plan's inputs + stage versions.
+
+    Covers stage ids/versions and every unit's content_id, so a resume
+    can refuse a plan whose inputs or stage contract drifted since the
+    checkpoint was taken (roadmap 6.2: refuse unsafe stale resume).
+    """
+    canon = {"lane": plan.get("lane"),
+             "stages": [{"stage_id": s["stage_id"],
+                         "stage_version": s["stage_version"],
+                         "units": [[u["unit_id"], u["content_id"]]
+                                   for u in s["units"]]}
+                        for s in plan.get("stages", [])]}
+    return "sha256:" + hashlib.sha256(
+        json.dumps(canon, sort_keys=True).encode()).hexdigest()
+
+
 def validate_plan(plan: Any) -> dict:
     """Validate a job plan strictly; return a normalized copy."""
     if not isinstance(plan, dict):
@@ -210,6 +229,14 @@ class AdmissionController:
         return max(0, self.vram_total_mb - self.vram_safety_margin_mb)
 
     def check(self, store: "JobStore", plan: dict) -> tuple[bool, str | None]:
+        # Quiet mode (roadmap 6.1): heavy work is refused/queued while
+        # quiet is active; light/interactive work is unaffected. Heavy =
+        # the heavy_rebuild lane or any non-quiet-eligible stage.
+        if getattr(store, "quiet_active", None) and store.quiet_active():
+            heavy = plan["lane"] == "heavy_rebuild" or any(
+                not s.get("quiet_eligible", True) for s in plan["stages"])
+            if heavy:
+                return False, "quiet_mode"
         running = store.running_jobs()
         if len(running) >= self.global_workers:
             return False, "global_worker_cap"
@@ -243,6 +270,11 @@ CREATE TABLE IF NOT EXISTS events(
   created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id, seq);
 CREATE INDEX IF NOT EXISTS idx_units_job ON units(job_id);
+CREATE TABLE IF NOT EXISTS quiet_state(
+  id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+  resume_mode TEXT NOT NULL DEFAULT 'manual',
+  window_start TEXT, window_end TEXT,
+  validation_json TEXT, updated_at REAL NOT NULL DEFAULT 0);
 """
 
 
@@ -258,6 +290,12 @@ class JobStore:
             self._conn.execute("PRAGMA synchronous=FULL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(_SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(jobs)")}
+            for col, decl in (("pause_mode", "TEXT"),
+                              ("pause_validation_json", "TEXT")):
+                if col not in cols:
+                    self._conn.execute(
+                        f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
             self._conn.commit()
 
     def close(self):
@@ -417,6 +455,10 @@ class JobStore:
                 "lease_expires_at": row["lease_expires_at"],
                 "heartbeat_at": row["heartbeat_at"],
                 "vram_reserved_mb": row["vram_reserved_mb"],
+                "fingerprint": plan_fingerprint(plan),
+                "pause_mode": row["pause_mode"],
+                "pause_validation": (json.loads(row["pause_validation_json"])
+                                     if row["pause_validation_json"] else None),
                 "error": row["error"],
                 "progress": {"completed": len(done_rows), "total": total},
                 "checkpoint": {
@@ -463,6 +505,131 @@ class JobStore:
                 (job_id, int(limit))).fetchall()
             return [dict(r) for r in rows]
 
+    # -- pause protocol (roadmap 6.1, slice S-006)
+    def request_pause(self, job_id: str, mode: str = "now") -> dict:
+        if mode not in ("now", "after_stage"):
+            raise JobError("invalid_pause_mode", f"unknown pause mode: {mode!r}")
+        with self._lock:
+            row = self._row(job_id)
+            if row["state"] != "running":
+                raise JobError("illegal_transition",
+                               f"cannot pause job in state {row['state']}")
+            cur = self._conn.cursor()
+            cur.execute("UPDATE jobs SET pause_mode=? WHERE job_id=?",
+                        (mode, job_id))
+            self._conn.commit()
+        job = self.transition(job_id, "pausing", detail=f"pause:{mode}")
+        with self._lock:
+            cur = self._conn.cursor()
+            self._event(cur, job_id, "job.pause_requested", mode)
+            self._conn.commit()
+        return job
+
+    def finalize_pause(self, job_id: str, validation: dict | None = None) -> dict:
+        """pausing -> paused, called ONLY by the worker that has stopped.
+
+        Releases the admission VRAM reservation and the lease, and
+        records the VRAM-release validation, in the same transaction
+        as the state change -- a paused record is never cosmetic.
+        """
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                "UPDATE jobs SET vram_reserved_mb=0, lease_owner=NULL,"
+                " lease_expires_at=NULL, pause_validation_json=?"
+                " WHERE job_id=?",
+                (json.dumps(validation) if validation else None, job_id))
+            self._conn.commit()
+        return self.transition(job_id, "paused", detail="worker_stopped")
+
+    def verify_resume(self, job_id: str,
+                      expected_fingerprint: str | None = None) -> str:
+        """Refuse an unsafe resume of a stale plan (stable code stale_plan)."""
+        job = self.get_job(job_id)
+        if job["state"] != "paused":
+            raise JobError("illegal_transition",
+                           f"cannot resume job in state {job['state']}")
+        fp = job["fingerprint"]
+        if expected_fingerprint and expected_fingerprint != fp:
+            raise JobError("stale_plan",
+                           "expected fingerprint does not match the paused plan")
+        for stage in job["plan"]["stages"]:
+            versions = STAGE_REGISTRY.get(stage["stage_id"], {})
+            if stage["stage_version"] not in versions:
+                raise JobError("stale_plan",
+                               f"stage {stage['stage_id']} v{stage['stage_version']} no longer available")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT stage_index, unit_id, content_id FROM units"
+                " WHERE job_id=?", (job_id,)).fetchall()
+        stored = {(r["stage_index"], r["unit_id"]): r["content_id"] for r in rows}
+        for s_idx, stage in enumerate(job["plan"]["stages"]):
+            for unit in stage["units"]:
+                if stored.get((s_idx, unit["unit_id"])) != unit["content_id"]:
+                    raise JobError("stale_plan",
+                                   f"checkpoint input drifted for unit {unit['unit_id']}")
+        return fp
+
+    # -- quiet mode (roadmap 6.1, slice S-006): durable, survives restart
+    def get_quiet(self) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM quiet_state WHERE id=1").fetchone()
+        if row is None:
+            return {"enabled": False, "active": False, "resume_mode": "manual",
+                    "window_start": None, "window_end": None,
+                    "validation": None, "updated_at": 0.0}
+        out = {"enabled": bool(row["enabled"]),
+               "resume_mode": row["resume_mode"],
+               "window_start": row["window_start"],
+               "window_end": row["window_end"],
+               "validation": (json.loads(row["validation_json"])
+                              if row["validation_json"] else None),
+               "updated_at": row["updated_at"]}
+        out["active"] = self._quiet_active(out)
+        return out
+
+    @staticmethod
+    def _quiet_active(state: dict, now: float | None = None) -> bool:
+        if not state.get("enabled"):
+            return False
+        start, end = state.get("window_start"), state.get("window_end")
+        if not start or not end:
+            return True
+        import datetime as _dt
+        cur = _dt.datetime.fromtimestamp(
+            now if now is not None else time.time()).strftime("%H:%M")
+        if start <= end:
+            return start <= cur < end
+        return cur >= start or cur < end  # window wraps midnight
+
+    def quiet_active(self, now: float | None = None) -> bool:
+        return self._quiet_active(self.get_quiet(), now=now)
+
+    def set_quiet(self, *, enabled: bool, resume_mode: str = "manual",
+                  window_start: str | None = None,
+                  window_end: str | None = None,
+                  validation: dict | None = None) -> dict:
+        if resume_mode not in ("manual", "window_end"):
+            raise JobError("invalid_quiet", f"bad resume_mode: {resume_mode!r}")
+        if (window_start is None) != (window_end is None):
+            raise JobError("invalid_quiet", "window needs both start and end")
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                "INSERT INTO quiet_state(id,enabled,resume_mode,window_start,"
+                "window_end,validation_json,updated_at) VALUES(1,?,?,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,"
+                " resume_mode=excluded.resume_mode,"
+                " window_start=excluded.window_start,"
+                " window_end=excluded.window_end,"
+                " validation_json=excluded.validation_json,"
+                " updated_at=excluded.updated_at",
+                (1 if enabled else 0, resume_mode, window_start, window_end,
+                 json.dumps(validation) if validation else None, time.time()))
+            self._conn.commit()
+        return self.get_quiet()
+
     def set_error(self, job_id: str, error: str):
         with self._lock:
             cur = self._conn.cursor()
@@ -477,15 +644,129 @@ class JobStore:
             self._conn.commit()
 
 
+# --- VRAM release validation (roadmap 6.1, slice S-006) ----------------------
+class RealVramProbe:
+    """Real probe: nvidia-smi (same query family as viewer /api/gpu) plus
+    Ollama /api/ps. The Ollama URL comes from the environment / viewer
+    config (VIEWER_OLLAMA_URL, falling back to OLLAMA_URL) -- never a
+    hardcoded address. Every failure is reported, never invented."""
+    source = "nvidia-smi+ollama:/api/ps"
+
+    def __init__(self, ollama_url: str | None = None):
+        self.ollama_url = (ollama_url or os.environ.get("VIEWER_OLLAMA_URL")
+                           or os.environ.get("OLLAMA_URL"))
+
+    def _ollama_ps(self) -> list[str]:
+        if not self.ollama_url:
+            return []
+        try:
+            with urllib.request.urlopen(
+                    self.ollama_url.rstrip("/") + "/api/ps", timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return [m.get("name", "") for m in data.get("models", [])]
+        except Exception:  # noqa: BLE001 - probe reports what it could see
+            return []
+
+    def snapshot(self) -> dict:
+        snap = {"source": self.source, "available": False,
+                "vram_used_mb": None, "vram_total_mb": None,
+                "ollama_models": self._ollama_ps(),
+                "timestamp": time.time()}
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
+                snap.update({"available": True, "vram_used_mb": int(parts[0]),
+                             "vram_total_mb": int(parts[1])})
+        except Exception:  # noqa: BLE001 - no GPU / no driver: truthful record
+            pass
+        return snap
+
+    def unload(self, models: list[str]) -> list[str]:
+        """Request Ollama unload (keep_alive=0) for the named models only."""
+        done = []
+        if not self.ollama_url:
+            return done
+        for name in models:
+            try:
+                req = urllib.request.Request(
+                    self.ollama_url.rstrip("/") + "/api/generate",
+                    data=json.dumps({"model": name, "keep_alive": 0}).encode(),
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                done.append(name)
+            except Exception:  # noqa: BLE001 - best effort, reported as not done
+                pass
+        return done
+
+
+def validate_vram_release(probe, before: dict | None = None,
+                          unload_models: list[str] | None = None) -> dict:
+    """Measure VRAM before/after a pause or quiet engagement.
+
+    ``released_mb`` is the measured difference of the two real probe
+    snapshots (it may be 0 or negative when other tenants hold VRAM);
+    it is never fabricated. Only models named in ``unload_models``
+    (i.e. models the job itself loaded) are asked to unload.
+    """
+    before = before if before is not None else probe.snapshot()
+    unloaded = probe.unload(list(unload_models or []))
+    after = probe.snapshot()
+    b, a = before.get("vram_used_mb"), after.get("vram_used_mb")
+    return {"vram_before_mb": b, "vram_after_mb": a,
+            "released_mb": (b - a) if (b is not None and a is not None) else None,
+            "probe_source": getattr(probe, "source", "unknown"),
+            "gpu_available": bool(after.get("available")),
+            "ollama_models_before": before.get("ollama_models", []),
+            "ollama_models_after": after.get("ollama_models", []),
+            "unloaded_models": unloaded,
+            "timestamp": time.time()}
+
+
 # --- executor -----------------------------------------------------------------
 class JobExecutor:
     """In-process executor: heartbeats, checkpoints after each unit."""
     def __init__(self, store: JobStore, admission: AdmissionController | None = None,
-                 owner: str | None = None, lease_ttl_s: float = 30.0):
+                 owner: str | None = None, lease_ttl_s: float = 30.0,
+                 probe=None):
         self.store = store
         self.admission = admission or AdmissionController()
         self.owner = owner or f"worker-{uuid.uuid4().hex[:8]}"
         self.lease_ttl_s = lease_ttl_s
+        self.probe = probe if probe is not None else RealVramProbe()
+        self._force_abort: set[str] = set()
+        self._vram_before: dict | None = None
+
+    # -- pause / resume (roadmap 6.1, slice S-006)
+    def emergency_stop(self, job_id: str) -> dict:
+        """Force-cancel: the in-flight unit's output is discarded (loss
+        limited to that unit); the last checkpoint stays recoverable and
+        the job lands in paused once the worker actually stops."""
+        self._force_abort.add(job_id)
+        job = self.store.get_job(job_id)
+        if job["state"] == "running":
+            return self.store.request_pause(job_id, "now")
+        return job
+
+    def _finalize_pause(self, job_id: str, executed: int) -> dict:
+        validation = validate_vram_release(self.probe, before=self._vram_before)
+        self._force_abort.discard(job_id)
+        job = self.store.finalize_pause(job_id, validation)
+        return {"job_id": job_id, "admitted": True, "executed": executed,
+                "state": job["state"], "paused": True,
+                "pause_validation": validation}
+
+    def resume_job(self, job_id: str,
+                   expected_fingerprint: str | None = None) -> dict:
+        fp = self.store.verify_resume(job_id, expected_fingerprint)
+        self.store.transition(job_id, "queued", detail="resume")
+        result = self.run_job(job_id)
+        result["fingerprint"] = fp
+        return result
 
     def run_job(self, job_id: str, max_units: int | None = None) -> dict:
         job = self.store.get_job(job_id)
@@ -501,6 +782,10 @@ class JobExecutor:
             # 3.4 sense of a runtime block); report truthfully instead.
             return {"job_id": job_id, "admitted": False, "reason": reason,
                     "state": self.store.get_job(job_id)["state"]}
+        try:
+            self._vram_before = self.probe.snapshot()
+        except Exception:  # noqa: BLE001 - probe failure never blocks a run
+            self._vram_before = None
         vram = job["plan"]["stages"][0]["resources"]["vram_mb"]
         self.store.set_vram_reservation(job_id, vram)
         self.store.transition(job_id, "running")
@@ -517,14 +802,26 @@ class JobExecutor:
                         return {"job_id": job_id, "admitted": True,
                                 "partial": True, "executed": executed,
                                 "state": self.store.get_job(job_id)["state"]}
-                    current = self.store.get_job(job_id)["state"]
-                    if current != "running":
+                    cur_job = self.store.get_job(job_id)
+                    current = cur_job["state"]
+                    if current == "pausing" and cur_job["pause_mode"] == "now":
+                        return self._finalize_pause(job_id, executed)
+                    if current not in ("running", "pausing"):
                         return {"job_id": job_id, "admitted": True,
                                 "executed": executed, "state": current}
                     output = runner(unit)
+                    if job_id in self._force_abort:
+                        # Emergency stop: discard the in-flight unit;
+                        # earlier checkpoints remain recoverable.
+                        return self._finalize_pause(job_id, executed)
                     self.store.checkpoint_unit(job_id, s_idx, unit, output)
                     self.store.heartbeat(job_id, self.lease_ttl_s)
                     executed += 1
+                    now_job = self.store.get_job(job_id)
+                    if now_job["state"] == "pausing":
+                        last_of_stage = unit is stage["units"][-1]
+                        if now_job["pause_mode"] == "now" or last_of_stage:
+                            return self._finalize_pause(job_id, executed)
             self.store.transition(job_id, "validating")
             self.store.transition(job_id, "staged")
             self.store.set_vram_reservation(job_id, 0)

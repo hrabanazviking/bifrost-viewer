@@ -230,9 +230,10 @@ def collect_backups(root: Path, *,
     it reports what the vaults on disk say about themselves (age from the
     manifest ``created_at``, last recorded verify evidence) plus a loud
     STALE flag. The backup root follows backup_vault's own discovery:
-    ``BIFROST_BACKUP_ROOT`` when set, else the inventory root's parent
-    (``~/ai`` in the installed layout — the same directory
-    ``backup_vault.default_backup_root()`` returns there).
+    ``BIFROST_BACKUP_ROOT`` when set, else a mounted marked external
+    drive (backup_vault.external_backup_root()), else the inventory
+    root's parent (``~/ai`` in the installed layout — the same
+    directory ``backup_vault.default_backup_root()`` returns there).
     """
     try:
         import backup_vault
@@ -240,8 +241,11 @@ def collect_backups(root: Path, *,
         return {"available": False, "reason": type(exc).__name__}
     if backup_root is None:
         configured = os.environ.get("BIFROST_BACKUP_ROOT")
-        backup_root = (Path(configured).expanduser() if configured
-                       else root.parent)
+        if configured:
+            backup_root = Path(configured).expanduser()
+        else:
+            backup_root = (backup_vault.external_backup_root()
+                           or root.parent)
     try:
         report = backup_vault.backup_freshness(backup_root)
     except Exception as exc:  # noqa: BLE001

@@ -24,8 +24,13 @@ Invariants:
   the database URL is passed to the pg tools as a single argument and
   is scrubbed from every error string.
 * The backup destination is discovered, never assumed: the parent
-  directory comes from ``BIFROST_BACKUP_ROOT`` when set, else
-  ``~/ai``; free space is checked before a dump starts.
+  directory comes from ``BIFROST_BACKUP_ROOT`` when set, else from
+  a mounted external drive carrying the ``bifrost-backups`` marker
+  directory (the Jarl's dedicated backup drive, preferred
+  automatically when connected), else ``~/ai`` on the internal
+  NVMe; free space is checked before a dump starts. Discovery
+  never raises: a missing or ambiguous drive falls back to the
+  internal home and never fails a backup run.
 
 CLI::
 
@@ -110,11 +115,70 @@ def dated_artifact_name(kind: str, when: datetime | None = None) -> str:
     return f"{kind}_{dated_stamp(when)}_{secrets.token_hex(3)}"
 
 
+EXTERNAL_MARKER_DIR = "bifrost-backups"
+
+
+def _media_roots() -> list[Path]:
+    """Standard per-user removable-media mount roots (Linux)."""
+    user = os.environ.get("USER") or Path.home().name
+    return [Path("/media") / user, Path("/run/media") / user]
+
+
+def _external_backup_candidates(
+        media_roots: list[Path] | None = None) -> list[Path]:
+    """Mounted external drives carrying the bifrost-backups marker.
+
+    A candidate is a first-level entry of a removable-media mount
+    root that is itself a mount point and holds a writable
+    ``bifrost-backups`` directory. Probing is defensive: any error
+    simply drops the candidate — discovery must never fail a run.
+    """
+    candidates: list[Path] = []
+    roots = media_roots if media_roots is not None else _media_roots()
+    for media_root in roots:
+        try:
+            entries = sorted(media_root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir() or not os.path.ismount(entry):
+                    continue
+                marked = entry / EXTERNAL_MARKER_DIR
+                if marked.is_dir() and os.access(marked, os.W_OK):
+                    candidates.append(marked)
+            except OSError:
+                continue
+    return candidates
+
+
 def default_backup_root() -> Path:
+    """Discover the vault parent directory, never assume it.
+
+    Order: ``BIFROST_BACKUP_ROOT`` (explicit configuration) -> the
+    single marked external backup drive when one is mounted ->
+    ``~/ai`` on the internal NVMe. Zero or ambiguous (2+) external
+    candidates fall back to the internal home; a missing drive
+    never fails a backup run.
+    """
     configured = os.environ.get("BIFROST_BACKUP_ROOT")
     if configured:
         return Path(configured).expanduser()
+    external = external_backup_root()
+    if external is not None:
+        return external
     return Path.home() / "ai"
+
+
+def external_backup_root() -> Path | None:
+    """The single marked external backup drive's vault root.
+
+    Returns None when no drive is mounted with the marker, or when
+    the discovery is ambiguous (2+ marked drives) — callers fall
+    back to their internal home rather than guess.
+    """
+    candidates = _external_backup_candidates()
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def load_db_url(repo_root: Path) -> str | None:

@@ -46,6 +46,19 @@ POST /api/jobs/{id}/publish         publish a staged (completed) durable job
 POST /api/jobs/{id}/pause           S-006 pause now / after_stage (truthful, worker-stopped)
 POST /api/jobs/{id}/resume          S-006 resume a paused job (stale-plan checked)
 GET  /api/quiet                     S-006 quiet-mode state; POST engages/disengages it
+GET  /api/watchtower                S-011 Source Watchtower overview (last/next/retry, truthful)
+POST /api/watchtower/sources        S-011 register a Watchtower source (credentials by reference only)
+GET  /api/watchtower/sources/{source_id}  S-011 source detail + scan history
+GET  /api/watchtower/sources/{source_id}/changes  S-011 Inspect Changes for a scan
+GET  /api/watchtower/sources/{source_id}/log  S-011 per-source scan log (redacted)
+POST /api/watchtower/sources/{source_id}/scan  S-011 Run One Source Now (background)
+POST /api/watchtower/scan-all       S-011 Run All enabled, unpaused sources
+POST /api/watchtower/retry          S-011 Retry Failed sources from their latest scans
+POST /api/watchtower/sources/{source_id}/pause  S-011 pause a source (next scan cleared)
+POST /api/watchtower/sources/{source_id}/resume  S-011 resume a paused source
+POST /api/watchtower/sources/{source_id}/disable  S-011 disable a source
+POST /api/watchtower/sources/{source_id}/enable  S-011 enable a source
+POST /api/watchtower/sources/{source_id}/schedule  S-011 set a source scan interval
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …

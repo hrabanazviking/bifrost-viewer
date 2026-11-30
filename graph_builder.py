@@ -16,6 +16,8 @@ import datetime
 import logging
 import os
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -40,20 +42,47 @@ def status_path(fp: str) -> Path:
     return CACHE_DIR / f"build_status_{fp}.json"
 
 
+# docs/bugs/0021: the stall watchdog (docs/bugs/0017) reads this file's
+# mtime as the builder's only sign of life, but a stage like the UMAP
+# projection over ~119k chunks runs silent far longer than the 600 s
+# threshold — the watchdog killed healthy builds and the recovery loop
+# respawned them forever. The builder now heartbeats: a daemon thread
+# rewrites the status file every HEARTBEAT_SEC, and every stage change
+# records stage_since so the watchdog can tell "alive in a long stage"
+# from "wedged in a stage" (stage ceiling) and "dead" (no heartbeat).
+HEARTBEAT_SEC = 20.0
+_status_lock = threading.Lock()
+_stage_state: dict = {"name": None, "since": 0.0}
+
+
 def write_status(fp: str, **fields) -> None:
     """Atomically write the status JSON so the polling endpoint never sees a
-    half-written file."""
-    existing: dict = {}
-    p = status_path(fp)
-    if p.exists():
-        try:
-            existing = orjson.loads(p.read_bytes())
-        except Exception:
+    half-written file. Serialized under a lock: the heartbeat thread and
+    the progress callback write concurrently."""
+    with _status_lock:
+        existing: dict = {}
+        p = status_path(fp)
+        if p.exists():
+            try:
+                existing = orjson.loads(p.read_bytes())
+            except Exception:
+                existing = {}
+        if not isinstance(existing, dict):
             existing = {}
-    if not isinstance(existing, dict):
-        existing = {}
-    existing.update(fields)
-    atomic_json(p, existing)
+        existing.update(fields)
+        atomic_json(p, existing)
+
+
+def _heartbeat(fp: str, stop: threading.Event) -> None:
+    """Rewrite the status file every HEARTBEAT_SEC so its mtime keeps
+    proving liveness while a long stage computes in silence."""
+    while not stop.wait(HEARTBEAT_SEC):
+        try:
+            write_status(fp,
+                         heartbeat_at=datetime.datetime.now().isoformat(),
+                         stage_since=_stage_state["since"])
+        except Exception:
+            pass
 
 
 def main() -> int:
@@ -72,12 +101,22 @@ def main() -> int:
     except Exception:
         pass
 
+    _stage_state.update({"name": "queued", "since": time.time()})
     write_status(fp, running=True, stage="queued", progress=0.0,
                  started_at=datetime.datetime.now().isoformat(),
+                 stage_since=_stage_state["since"],
+                 heartbeat_at=datetime.datetime.now().isoformat(),
                  finished_at=None, error=None, pid=os.getpid())
+    _stop_heartbeat = threading.Event()
+    _hb = threading.Thread(target=_heartbeat, args=(fp, _stop_heartbeat),
+                           daemon=True, name="status-heartbeat")
+    _hb.start()
 
     def progress(stage: str, frac: float) -> None:
-        write_status(fp, stage=stage, progress=float(frac))
+        if stage != _stage_state["name"]:
+            _stage_state.update({"name": stage, "since": time.time()})
+        write_status(fp, stage=stage, progress=float(frac),
+                     stage_since=_stage_state["since"])
 
     try:
         target, g = _compute_graph(source_fp, entity, progress)
@@ -85,7 +124,7 @@ def main() -> int:
 
         write_status(fp, running=False, stage="done", progress=1.0,
                      finished_at=datetime.datetime.now().isoformat(),
-                     error=None)
+                     error=None, stall_kills=0)
         log.info("graph build complete · fp=%s · cache=%s", fp, target.name)
         return 0
     except Exception as e:
@@ -96,6 +135,7 @@ def main() -> int:
         log.error("graph build FAILED · fp=%s\n%s", fp, tb)
         return 1
     finally:
+        _stop_heartbeat.set()
         from viewer import close_pool
         close_pool()
 

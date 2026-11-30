@@ -43,6 +43,7 @@ see the Resolved table below. **The backlog is empty.**_
 | 0015 | CDN deps lacked SRI | medium | `static/index.html` | `integrity="sha384-..."` + `crossorigin="anonymous"` on all three scripts. Pin recipe in HTML comment. |
 | 0016 | `@app.on_event` deprecated | low | `viewer.py` | Migrated to `lifespan` async context manager. Deprecation warnings gone. |
 | 0017 | No subprocess watchdog | medium | `viewer.py` | `_watchdog_check()` runs inside `graph_build_status`: if the build's status JSON hasn't been updated in `VIEWER_BUILD_STALL_AFTER_SEC` (default 600 s) the subprocess is killed and `stage` is marked `stalled`. |
+| 0021 | Graph-builder watchdog kill-respawn loop | high | `viewer.py`, `graph_builder.py` | The 0017 watchdog killed healthy builds whose UMAP stage ran silent past 600 s, and the recovery loop respawned them forever (live incident 2026-11-30, all-core CPU loop). Fixed: builder heartbeat (20 s), two-tier watchdog (heartbeat silence 600 s / stage ceiling 3600 s), `stall_kills` loop guard in `kick_off_build`, entity-supervisor parity. Verified: suite 123 passed, live build completed 02:55 EST. Full report: [0021-graph-builder-watchdog-loop.md](0021-graph-builder-watchdog-loop.md). |
 | 0018 | `require_token` implicit return | low | `viewer.py` | Explicit `return None` + docstring. |
 | 0019 | `db_conn()` no type hint | low | `viewer.py` | Docstring now documents the `psycopg_pool.PoolConnectionContext` → `psycopg.Connection` contract. |
 

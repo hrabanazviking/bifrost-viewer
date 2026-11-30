@@ -153,6 +153,15 @@ HDBSCAN_SUBSAMPLE_SIZE = int(os.environ.get("VIEWER_HDBSCAN_SUBSAMPLE_SIZE", "60
 # docs/bugs/0017: if the graph_builder subprocess goes this long without
 # updating its status file, treat it as stalled and kill it.
 BUILD_STALL_AFTER_SEC = int(os.environ.get("VIEWER_BUILD_STALL_AFTER_SEC", "600"))
+# docs/bugs/0021: the builder heartbeats its status file (graph_builder.py),
+# so file staleness now means the process is dead or wedged whole. A live
+# builder may still sit in one stage a long time (UMAP over ~119k chunks);
+# the stage ceiling is the honest bound for "wedged in a stage", and the
+# stall-kill breaker makes a kill-respawn loop impossible: after
+# BUILD_MAX_STALL_KILLS watchdog kills of one fingerprint, automatic
+# respawn stops until a human forces a build (POST /api/graph/build).
+BUILD_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_BUILD_STAGE_CEILING_SEC", "3600"))
+BUILD_MAX_STALL_KILLS = int(os.environ.get("VIEWER_BUILD_MAX_STALL_KILLS", "2"))
 EDGE_LABEL_TERMS = int(os.environ.get("VIEWER_EDGE_LABEL_TERMS", "4"))
 OLLAMA_URL = os.environ["VIEWER_OLLAMA_URL"]
 EMBED_MODEL = os.environ["VIEWER_EMBED_MODEL"]
@@ -693,10 +702,31 @@ def kick_off_build(force: bool = False) -> bool:
             return False
         if not force and _graph_cache_valid(fp):
             return False
+        # docs/bugs/0021: loop guard — a fingerprint whose builds the
+        # watchdog has already killed BUILD_MAX_STALL_KILLS times is not
+        # respawned automatically; a forced build (a human hand) resets
+        # the count. The count rides in the status file so it survives
+        # both respawns and viewer restarts.
+        prev_status = _read_build_status(fp)
+        stall_kills = int(prev_status.get("stall_kills") or 0)
+        if force:
+            stall_kills = 0
+        elif stall_kills >= BUILD_MAX_STALL_KILLS:
+            atomic_json(_build_status_path(fp), {
+                "running": False, "stage": "loop-guard",
+                "fingerprint": fp, "stall_kills": stall_kills,
+                "error": (f"watchdog killed {stall_kills} builds of this "
+                          "fingerprint; automatic respawn stopped "
+                          "(docs/bugs/0021) — force a build to retry"),
+            })
+            log.warning("graph build loop-guard: fp=%s stall_kills=%s — not respawning",
+                        fp, stall_kills)
+            return False
         log_path = LOG_DIR / f"graph_build_{time.time_ns()}.log"
         atomic_json(_build_status_path(fp), {
             "running": True, "stage": "queued", "progress": 0.0, "fingerprint": fp,
             "started_at": datetime.datetime.now().isoformat(), "error": None,
+            "stall_kills": stall_kills,
         })
         try:
             with log_path.open("w") as stream:
@@ -863,8 +893,16 @@ def get_graph(level: str = "chunk", _=Depends(require_token)):
 
 
 def _watchdog_check(st: dict, fp: str) -> dict:
-    """docs/bugs/0017: if the build hasn't updated its status file in
-    BUILD_STALL_AFTER_SEC seconds, kill the subprocess and mark stalled."""
+    """docs/bugs/0017 + 0021: two-tier stall detection.
+
+    Tier 1 (0017): the status file's mtime is the builder's heartbeat —
+    graph_builder.py rewrites it every ~20 s even mid-stage, so a file
+    older than BUILD_STALL_AFTER_SEC means the process is dead or wedged
+    whole. Tier 2 (0021): a live builder whose current stage has run
+    longer than BUILD_STAGE_CEILING_SEC is wedged in that stage. Either
+    kill is counted in the status file's stall_kills; kick_off_build's
+    loop guard stops automatic respawn at BUILD_MAX_STALL_KILLS, so a
+    kill-respawn loop can never run away again."""
     if not st.get("running"):
         return st
     status_file = _build_status_path(fp)
@@ -872,7 +910,20 @@ def _watchdog_check(st: dict, fp: str) -> dict:
         return st
     age = time.time() - status_file.stat().st_mtime
     st["status_age_seconds"] = round(age, 1)
-    if age <= BUILD_STALL_AFTER_SEC:
+    reason = None
+    if age > BUILD_STALL_AFTER_SEC:
+        reason = (f"no heartbeat update for {age:.0f}s "
+                  f"(threshold {BUILD_STALL_AFTER_SEC}s)")
+    else:
+        stage_since = st.get("stage_since")
+        if isinstance(stage_since, (int, float)) and stage_since > 0:
+            stage_age = time.time() - float(stage_since)
+            st["stage_age_seconds"] = round(stage_age, 1)
+            if stage_age > BUILD_STAGE_CEILING_SEC:
+                reason = (f"stage {st.get('stage')!r} ran {stage_age:.0f}s "
+                          f"(ceiling {BUILD_STAGE_CEILING_SEC}s) with a live "
+                          "heartbeat — wedged in stage")
+    if reason is None:
         return st
     # Stalled. Kill the subprocess (if any) and mark accordingly.
     with _build_proc_lock:
@@ -880,14 +931,14 @@ def _watchdog_check(st: dict, fp: str) -> dict:
         if p is not None and p.poll() is None and _build_proc["fp"] == fp:
             try:
                 p.kill()
-                log.warning("graph_builder stalled (no status update for %.0fs) — killed pid=%s",
-                            age, p.pid)
+                log.warning("graph_builder stalled (%s) — killed pid=%s",
+                            reason, p.pid)
             except Exception as e:
                 log.warning("failed to kill stalled graph_builder: %s", e)
     st["running"] = False
     st["stage"] = "stalled"
-    st["error"] = (f"no progress update for {age:.0f}s (threshold {BUILD_STALL_AFTER_SEC}s); "
-                   "subprocess killed")
+    st["stall_kills"] = int(st.get("stall_kills") or 0) + 1
+    st["error"] = reason + "; subprocess killed"
     # Persist the stall to the status file so subsequent reads agree
     try:
         atomic_json(status_file, st)
@@ -1202,7 +1253,19 @@ def _check_entity_layout() -> None:
         fp = "entity_" + _entity_proc["fp"]
         path = _build_status_path(fp)
         updated = path.stat().st_mtime if path.exists() else _entity_proc["started_at"]
-        if time.time() - updated <= BUILD_STALL_AFTER_SEC:
+        stale = time.time() - updated > BUILD_STALL_AFTER_SEC
+        if not stale and path.exists():
+            # docs/bugs/0021: same two-tier rule as the chunk watchdog —
+            # a live heartbeat with one stage older than the ceiling is
+            # a builder wedged in that stage, not a healthy long stage.
+            try:
+                _st = orjson.loads(path.read_bytes())
+                _since = _st.get("stage_since")
+                if isinstance(_since, (int, float)) and _since > 0:
+                    stale = time.time() - float(_since) > BUILD_STAGE_CEILING_SEC
+            except Exception:
+                pass
+        if not stale:
             return
         proc.kill()
         proc.wait(timeout=5)

@@ -1,0 +1,31 @@
+name: CI
+# House rule: GitHub workflows are MANUAL-ONLY (workflow_dispatch).
+# No push / pull_request triggers, ever.
+# Bifröst depends on skein-kg and skry-kg as sibling path dependencies
+# (pyproject [tool.uv.sources]), so all three repos are checked out
+# side by side before syncing.
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ingest-viewer
+      - uses: actions/checkout@v4
+        with:
+          repository: hrabanazviking/skein-kg
+          path: skein-kg
+      - uses: actions/checkout@v4
+        with:
+          repository: hrabanazviking/skry-kg
+          path: skry-kg
+      - uses: astral-sh/setup-uv@v5
+      - run: uv python install 3.13
+      - working-directory: ingest-viewer
+        run: uv sync --group dev
+      - working-directory: ingest-viewer
+        run: uv run python -m compileall -q scripts tests sdk viewer.py graph_builder.py
+      - working-directory: ingest-viewer
+        run: uv run pytest tests/ -q

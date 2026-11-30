@@ -34,6 +34,7 @@ CLI::
     uv run --frozen python scripts/backup_vault.py preview VAULT_DIR
     uv run --frozen python scripts/backup_vault.py rehearse VAULT_DIR
     uv run --frozen python scripts/backup_vault.py list [--root PATH]
+    uv run --frozen python scripts/backup_vault.py freshness [--root PATH]
 """
 from __future__ import annotations
 
@@ -54,6 +55,7 @@ from urllib.parse import urlparse, urlunparse
 MANIFEST_NAME = "MANIFEST.json"
 CHECKSUMS_NAME = "SHA256SUMS.txt"
 REHEARSAL_NAME = "RESTORE_REHEARSAL.json"
+VERIFY_NAME = "VERIFY.json"
 CONFIG_MANIFEST_NAME = "CONFIG_MANIFEST.tsv"
 FORMAT_VERSION = 1
 SCRATCH_DB_RE = re.compile(r"^bifrost_scratch_[a-z0-9_]+$")
@@ -152,7 +154,7 @@ def build_manifest(vault_dir: Path, *, scope: str,
         if not path.is_file():
             continue
         rel = path.relative_to(vault_dir).as_posix()
-        if rel in (MANIFEST_NAME, CHECKSUMS_NAME):
+        if rel in (MANIFEST_NAME, CHECKSUMS_NAME, VERIFY_NAME):
             continue
         artifacts.append({
             "path": rel,
@@ -202,7 +204,8 @@ def verify_vault(vault_dir: Path) -> dict[str, Any]:
     for path in sorted(vault_dir.rglob("*")):
         if path.is_file():
             rel = path.relative_to(vault_dir).as_posix()
-            if rel not in listed and rel not in (MANIFEST_NAME, CHECKSUMS_NAME):
+            if rel not in listed and rel not in (MANIFEST_NAME, CHECKSUMS_NAME,
+                                                 VERIFY_NAME):
                 problems.append({"path": rel, "problem": "unlisted"})
     return {
         "vault": str(vault_dir),
@@ -236,6 +239,173 @@ def list_vaults(root: Path) -> list[dict[str, Any]]:
                 "rehearsal": facts.get("rehearsal"),
             })
     return out
+
+
+# ---------------------------------------------------------------------------
+# verify records + freshness self-report (hardening slice H8)
+# ---------------------------------------------------------------------------
+# Before H8 nothing persisted a hash-verify result: verify_vault computed
+# one and every caller dropped it (create_vault checked it in memory only).
+# The only verification evidence on disk was the restore *rehearsal*
+# (RESTORE_REHEARSAL.json + manifest facts.rehearsal). record_verify now
+# persists a verify summary as VERIFY.json inside the vault; VERIFY.json is
+# vault metadata (excluded from the manifest and from verify's unlisted
+# check, like MANIFEST.json itself), so recording one never invalidates a
+# vault. verify_vault itself stays pure/read-only.
+
+#: A vault whose newest instance is older than this is loudly STALE.
+#: Justification: a vault is a full ~650 MB dump + graph payloads; the
+#: expansion created them ad hoc, and a weekly cadence is the loosest
+#: interval at which a silently-ageing vault is still caught while the
+#: loss window stays at one week of second-brain growth.
+STALE_AFTER_DAYS = 7
+
+
+def record_verify(vault_dir: Path) -> dict[str, Any]:
+    """Run verify_vault and persist the summary as VERIFY.json in the vault."""
+    result = verify_vault(vault_dir)
+    record = {
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "ok": result["ok"],
+        "checked": result["checked"],
+        "problems": result["problems"],
+    }
+    (vault_dir / VERIFY_NAME).write_text(
+        json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return {**result, "verified_at": record["verified_at"],
+            "recorded_to": str(vault_dir / VERIFY_NAME)}
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _verify_evidence(vault_dir: Path,
+                     manifest: dict[str, Any]) -> dict[str, Any]:
+    """Last verification evidence recorded *in the vault itself*.
+
+    Preference: VERIFY.json (hash verify, H8+), then the restore rehearsal
+    recorded in the manifest facts / RESTORE_REHEARSAL.json (a rehearsal is
+    strictly stronger than a hash verify: restore + row-count comparison).
+    With neither, the state is honestly ``not_recorded``.
+    """
+    verify_file = vault_dir / VERIFY_NAME
+    if verify_file.is_file():
+        try:
+            record = json.loads(verify_file.read_text())
+            return {"state": "recorded", "source": VERIFY_NAME,
+                    "ok": record.get("ok"),
+                    "checked": record.get("checked"),
+                    "problems": len(record.get("problems", [])),
+                    "at": record.get("verified_at")}
+        except (OSError, ValueError):
+            pass
+    rehearsal = (manifest.get("facts") or {}).get("rehearsal")
+    if isinstance(rehearsal, dict) and rehearsal.get("at"):
+        return {"state": "recorded", "source": "rehearsal",
+                "ok": rehearsal.get("ok"), "checked": None,
+                "problems": None, "at": rehearsal.get("at")}
+    rehearsal_file = vault_dir / REHEARSAL_NAME
+    if rehearsal_file.is_file():
+        try:
+            record = json.loads(rehearsal_file.read_text())
+            return {"state": "recorded", "source": "rehearsal",
+                    "ok": record.get("ok"), "checked": None,
+                    "problems": None, "at": record.get("restored_at")}
+        except (OSError, ValueError):
+            pass
+    return {"state": "not_recorded", "source": None, "ok": None,
+            "checked": None, "problems": None, "at": None}
+
+
+def vault_freshness(vault_dir: Path, *, now: datetime,
+                    stale_after_days: float = STALE_AFTER_DAYS) -> dict[str, Any]:
+    """Freshness facts for one vault, read from its manifest only."""
+    manifest = read_manifest(vault_dir)
+    created = _parse_iso(manifest.get("created_at"))
+    age_seconds = (now - created).total_seconds() if created else None
+    verify = _verify_evidence(vault_dir, manifest)
+    reasons: list[str] = []
+    if created is None:
+        reasons.append("manifest has no parseable created_at")
+    elif age_seconds is not None and age_seconds > stale_after_days * 86400:
+        reasons.append(
+            f"age {age_seconds / 86400:.1f} days exceeds the "
+            f"{stale_after_days:g}-day threshold")
+    if verify["state"] == "not_recorded":
+        reasons.append("verify state: not recorded (no VERIFY.json, "
+                       "no restore rehearsal on record)")
+    elif verify["ok"] is False:
+        reasons.append(f"last recorded verification FAILED "
+                       f"(source: {verify['source']})")
+    return {
+        "name": vault_dir.name,
+        "path": str(vault_dir),
+        "created_at": manifest.get("created_at"),
+        "age_seconds": (round(age_seconds, 1)
+                        if age_seconds is not None else None),
+        "age_days": (round(age_seconds / 86400, 3)
+                     if age_seconds is not None else None),
+        "scope": manifest.get("scope"),
+        "artifacts": len(manifest.get("artifacts", [])),
+        "verify": verify,
+        "stale": bool(reasons),
+        "stale_reasons": reasons,
+    }
+
+
+def backup_freshness(root: Path | None = None, *,
+                     now: datetime | None = None,
+                     stale_after_days: float = STALE_AFTER_DAYS
+                     ) -> dict[str, Any]:
+    """Backup freshness self-report over every vault under *root*.
+
+    Detection only (hardening H8): this never creates or verifies a vault;
+    it reads manifests and recorded verify evidence. Status is one of
+    ``NO_VAULTS`` (nothing to protect us — loudly stale), ``STALE`` (the
+    newest vault breaches a rule) or ``OK``.
+    """
+    root = root or default_backup_root()
+    now = now or datetime.now(timezone.utc)
+    vaults: list[dict[str, Any]] = []
+    if root.is_dir():
+        for path in sorted(root.glob(VAULT_PREFIX + "*")):
+            if path.is_dir() and (path / MANIFEST_NAME).is_file():
+                try:
+                    vaults.append(vault_freshness(
+                        path, now=now, stale_after_days=stale_after_days))
+                except (OSError, ValueError):
+                    continue
+    vaults.sort(key=lambda v: v["created_at"] or "")
+    newest = vaults[-1] if vaults else None
+    if newest is None:
+        status, stale, reasons = "NO_VAULTS", True, [
+            f"no vaults found under {root}"]
+    elif newest["stale"]:
+        status, stale = "STALE", True
+        reasons = [f"newest vault {newest['name']}: {r}"
+                   for r in newest["stale_reasons"]]
+    else:
+        status, stale, reasons = "OK", False, []
+    return {
+        "root": str(root),
+        "checked_at": now.isoformat(),
+        "stale_after_days": stale_after_days,
+        "status": status,
+        "stale": stale,
+        "stale_reasons": reasons,
+        "vault_count": len(vaults),
+        "newest": newest,
+        "vaults": vaults,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +533,7 @@ def create_vault(repo_root: Path, backup_root: Path | None = None,
     verification = verify_vault(vault_dir)
     if not verification["ok"]:
         raise RuntimeError(f"fresh vault failed verification: {verification['problems']}")
+    record_verify(vault_dir)  # H8: a vault is born with its verify on record
     return {"vault": str(vault_dir), "name": vault_dir.name,
             "manifest": manifest, "verification": verification}
 
@@ -483,13 +654,18 @@ def main(argv: list[str] | None = None) -> int:
                          default=Path(__file__).resolve().parent.parent)
     listing = sub.add_parser("list")
     listing.add_argument("--root", type=Path, default=None)
+    freshness = sub.add_parser("freshness")
+    freshness.add_argument("--root", type=Path, default=None)
+    freshness.add_argument("--stale-days", type=float,
+                           default=STALE_AFTER_DAYS)
     args = parser.parse_args(argv)
     if args.command == "create":
         result = create_vault(args.repo, args.root)
         print(json.dumps({"vault": result["vault"],
                           "verification": result["verification"]}, indent=2))
     elif args.command == "verify":
-        print(json.dumps(verify_vault(args.vault), indent=2))
+        # H8: an explicit verify leaves its result on record in the vault.
+        print(json.dumps(record_verify(args.vault), indent=2))
     elif args.command == "preview":
         print(json.dumps(restore_preview(args.vault), indent=2))
     elif args.command == "rehearse":
@@ -502,6 +678,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if evidence["ok"] else 1
     elif args.command == "list":
         print(json.dumps(list_vaults(args.root or default_backup_root()), indent=2))
+    elif args.command == "freshness":
+        report = backup_freshness(args.root or default_backup_root(),
+                                  stale_after_days=args.stale_days)
+        print(json.dumps(report, indent=2))
+        return 1 if report["stale"] else 0
     return 0
 
 

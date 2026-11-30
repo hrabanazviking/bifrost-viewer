@@ -316,15 +316,79 @@ def test_github_import_counts_exact_and_idempotent(store, engine, tmp_path):
     result = engine.import_github_state(path)
     assert result == {"sources": 1, "items_added": 3, "versions_added": 3,
                       "items_skipped": 0}
-    item = store.get_item("github-collector", "RepoOne:README.md")
+    item = store.get_item("github-collector",
+                          "RepoOne:README.md#" + "d" * 64)
     assert item["content_hash"] == "d" * 64
     assert item["revision"]["repo_head_sha"] == "1" * 40
-    brain = store.get_item("github-collector", "RepoOne:src/main.py")
+    brain = store.get_item("github-collector",
+                           "RepoOne:src/main.py#" + "f" * 64)
     assert brain["content_hash"] == "f" * 64  # brain_hashes merged in
     again = engine.import_github_state(path)
     assert again["items_added"] == 0 and again["versions_added"] == 0
     assert again["items_skipped"] == 3
     assert store.version_count("github-collector") == 3
+
+
+def github_state_many_hashes_one_path(tmp_path: Path) -> Path:
+    """Synthetic state shaped like the real collector state: one
+    repo:path carrying many content hashes (every version ever
+    placed accumulates in ``hashes``), plus a brain_hashes entry."""
+    state = {
+        "version": 2, "updated": "2026-11-30T09:50:36+00:00",
+        "hashes": {
+            "a" * 64: {"file": "gh-a.md", "path": "WAVE_PLAN.md",
+                       "placed_at": "2026-11-18T06:36:47+00:00",
+                       "repo": "RuneForgeAI-Samverk"},
+            "b" * 64: {"file": "gh-b.md", "path": "WAVE_PLAN.md",
+                       "placed_at": "2026-11-19T06:36:47+00:00",
+                       "repo": "RuneForgeAI-Samverk"},
+            "c" * 64: {"file": "gh-c.md", "path": "WAVE_PLAN.md",
+                       "placed_at": "2026-11-20T06:36:47+00:00",
+                       "repo": "RuneForgeAI-Samverk"}},
+        "brain_hashes": {
+            "d" * 64: {"file": "gh-d.md", "path": "WAVE_PLAN.md",
+                       "seen_at": "2026-11-21T00:00:00+00:00",
+                       "repo": "RuneForgeAI-Samverk"}},
+        "repos": {
+            "RuneForgeAI-Samverk": {
+                "sha": "1" * 40,
+                "swept_at": "2026-11-30T09:50:36+00:00",
+                "unchanged": True}}}
+    path = tmp_path / "github-many-hashes-state.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    return path
+
+
+def test_github_import_many_hashes_one_path_no_scan_churn(store, engine,
+                                                          tmp_path):
+    # Regression (S-010, roadmap 8.4): item identity is the placement
+    # hash, not repo:path. The old repo:path scheme churned these as
+    # endless false "updated" versions on repeated scans.
+    path = github_state_many_hashes_one_path(tmp_path)
+    result = engine.import_github_state(path)
+    assert result == {"sources": 1, "items_added": 4, "versions_added": 4,
+                      "items_skipped": 0}
+    assert store.item_count("github-collector") == 4
+    for digest in ("a", "b", "c", "d"):
+        item = store.get_item(
+            "github-collector",
+            "RuneForgeAI-Samverk:WAVE_PLAN.md#" + digest * 64)
+        assert item is not None
+        assert item["content_hash"] == digest * 64
+        assert item["title"] == "RuneForgeAI-Samverk:WAVE_PLAN.md"
+        assert item["revision"]["repo"] == "RuneForgeAI-Samverk"
+        assert item["revision"]["path"] == "WAVE_PLAN.md"
+    first = engine.scan("github-collector")
+    assert first["counts"] == {"new": 0, "updated": 0, "unchanged": 4,
+                               "duplicate": 0, "failed": 0}
+    second = engine.scan("github-collector")
+    assert second["counts"] == {"new": 0, "updated": 0, "unchanged": 4,
+                                "duplicate": 0, "failed": 0}
+    # Stability: no churn versions were created by either scan.
+    assert store.item_count("github-collector") == 4
+    assert store.version_count("github-collector") == 4
+    assert store.version_count("github-collector") == store.item_count(
+        "github-collector")
 
 
 def test_blog_source_scan_after_import_is_unchanged(store, engine, tmp_path):

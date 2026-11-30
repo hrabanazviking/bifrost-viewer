@@ -47,7 +47,11 @@ Design:
   the store exactly once: blog items group into one source per blog,
   id ``blog:<prefix>`` where ``<prefix>`` is the state key's segment
   before the first ``:``; GitHub items land in the single source
-  ``github-collector``. Re-importing adds zero items and versions.
+  ``github-collector``, with item external_id
+  ``repo:path#content_hash`` (the placement hash: the collector's
+  ``hashes`` map accumulates every version ever placed for a
+  repo:path, so the path alone is not an item identity).
+  Re-importing adds zero items and versions.
 """
 from __future__ import annotations
 
@@ -928,12 +932,24 @@ class BlogCollectorAdapter(_BaseAdapter):
                 "report_total_placed": (report or {}).get("total_placed")}
 
 
+def _github_external_id(repo: str, path: str, content_hash: str) -> str:
+    """GitHub collector item identity: the placement, not the path.
+
+    The collector's state accumulates every content hash ever placed
+    for a repo:path, so ``repo:path`` alone collides across versions.
+    Including the full content hash makes each recorded placement a
+    unique, immutable item.
+    """
+    return f"{repo}:{path}#{content_hash}"
+
+
 class GitHubCollectorAdapter(_BaseAdapter):
     """Bridge to the existing GitHub collector (hash-only, 8.1).
 
     Reads its state.json shape ``{hashes|brain_hashes: {sha256:
     {path, repo, ...}}, repos: {name: {sha, swept_at, ...}}}``.
-    external_id = ``repo:path``; the revision carries the recorded
+    external_id = ``repo:path#content_hash`` (see
+    ``_github_external_id``); the revision carries the recorded
     content hash plus the repo head SHA / sweep time from the repos
     map when present. Content is already placed by the collector, so
     ``fetch`` returns None.
@@ -969,8 +985,8 @@ class GitHubCollectorAdapter(_BaseAdapter):
             path = record.get("path") or ""
             head = repos.get(repo, {}) or {}
             out.append({
-                "external_id": f"{repo}:{path}",
-                "title": path or None,
+                "external_id": _github_external_id(repo, path, sha),
+                "title": f"{repo}:{path}" if repo or path else None,
                 "revision": {"content_hash": sha,
                              "repo": repo, "path": path,
                              "file": record.get("file"),
@@ -1319,6 +1335,9 @@ class ScanEngine:
         """Import the GitHub collector's state.json (idempotent).
 
         Source-id scheme: the single stable source ``github-collector``.
+        Item external_id scheme: ``repo:path#content_hash`` (the
+        placement hash), matching GitHubCollectorAdapter.list_items
+        exactly, so import and scan agree.
         """
         state_path = Path(path).expanduser()
         adapter = GitHubCollectorAdapter(state_path)

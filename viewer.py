@@ -66,6 +66,8 @@ POST /api/workspace/drafts/{draft_id}/revisions  S-012 append a revision (optimi
 GET  /api/workspace/drafts/{draft_id}/diff  S-012 unified diff between revisions
 GET  /api/workspace/drafts/{draft_id}/source-check  S-012 verify source unchanged (recorded hash)
 POST /api/workspace/drafts/{draft_id}/publish  S-012 publish via versioned Ingest payload (authorized only)
+GET  /api/libreoffice/status        S-013 LibreOffice probe (soffice version + UNO import status)
+POST /api/libreoffice/convert       S-013 sandboxed headless conversion of a workspace draft revision (macros disabled, timeout enforced)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -2406,6 +2408,88 @@ def workspace_publish(draft_id: str, payload: dict = Body(default={}), request: 
         log.warning("workspace publish queue failed for %s: %s", draft_id, exc)
         result["ingest_error"] = str(exc)
     return orj(result)
+
+
+# --- LibreOffice conversion (roadmap S-013, Phase 6; sections 9.3 B+C + 19 S-013) ---
+# Surface over scripts/libreoffice.py: sandboxed headless conversions of
+# workspace draft revisions (dedicated macro-disabled profile, per-job
+# sandbox, timeout enforced). Binary artifacts are reported by hash +
+# size only -- never stored in SQLite. A converted text artifact becomes
+# a new draft revision ONLY when the caller passes save_as_revision.
+
+_libreoffice_lib_cache: dict = {}
+
+
+def _libreoffice_lib():
+    if "module" not in _libreoffice_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "libreoffice", PROJECT / "scripts" / "libreoffice.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _libreoffice_lib_cache["module"] = module
+    return _libreoffice_lib_cache["module"]
+
+
+@app.get("/api/libreoffice/status")
+@safely("libreoffice_status")
+def libreoffice_status(_=Depends(require_token)):
+    lib = _libreoffice_lib()
+    return orj(lib.probe())
+
+
+@app.post("/api/libreoffice/convert")
+@safely("libreoffice_convert")
+def libreoffice_convert(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _libreoffice_lib()
+    ws_lib = _workspace_lib()
+    store = _workspace_store()
+    payload = payload or {}
+    draft_id = payload.get("draft_id")
+    target = str(payload.get("target_format") or "").lower()
+    if not draft_id:
+        raise HTTPException(400, detail="missing_draft_id: convert needs draft_id")
+    if not target:
+        raise HTTPException(400, detail="missing_target_format: convert needs target_format")
+    draft = _workspace_or_404(draft_id)
+    rev_no = int(payload["rev"]) if payload.get("rev") is not None else int(draft["current_rev"])
+    try:
+        revision = store.get_revision(draft_id, rev_no)
+    except ws_lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+    source_text = revision["content"]
+    import tempfile as _tf
+    from pathlib import Path as _P
+    tmp = _P(_tf.mkdtemp(prefix="bifrost-lo-api-"))
+    try:
+        src = tmp / "draft.txt"
+        src.write_text(source_text, encoding="utf-8")
+        try:
+            result = lib.convert(src, target, out_dir=tmp / "out")
+        except lib.LibreOfficeError as exc:
+            raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+        body = {"draft_id": draft_id, "rev": rev_no,
+                "target_format": result["target_format"],
+                "source_format": result["source_format"],
+                "sha256": result["sha256"], "size": result["size"],
+                "saved_as_revision": False}
+        if target in lib.TEXT_TARGET_FORMATS:
+            recovered = _P(result["output_path"]).read_text(
+                encoding="utf-8", errors="replace").lstrip("\ufeff")
+            body["fidelity"] = lib.fidelity_report(source_text, recovered)
+            if payload.get("save_as_revision") is True:
+                try:
+                    new_rev = store.add_revision(
+                        draft_id, recovered, int(draft["current_rev"]),
+                        note=f"libreoffice convert to {target} (S-013)")
+                except ws_lib.WorkspaceError as exc:
+                    raise _workspace_http(exc) from None
+                body["saved_as_revision"] = True
+                body["new_rev"] = new_rev["rev_no"]
+        return orj(body)
+    finally:
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
 
 
 @app.get("/watchtower")

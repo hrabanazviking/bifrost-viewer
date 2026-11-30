@@ -18,3 +18,11 @@ limits live in inbox.defaults.json, overridden with INGEST_WATCH_* variables.
 Malformed inputs stay blocked until changed; dependency/configuration failures
 back off the whole inbox. Per-URL completion survives interruption. Health and
 trusted parser progress live in private hidden inbox JSON files.
+
+inventory.py is the read-only installation inventory (roadmap slice S-001).
+It emits a JSON inventory of the actual installed Second Brain — repository
+checkouts, service units, configuration presence (never values, apart from
+whitelisted model/port identities), knowledge-database counts, graph-cache
+baselines, watchers/collectors, filesystems and hardware. It writes nothing:
+git runs with GIT_OPTIONAL_LOCKS=0 and the database session is opened
+read-only. Run it with `uv run --frozen python scripts/inventory.py`.

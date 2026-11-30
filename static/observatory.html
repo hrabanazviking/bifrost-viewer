@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bifröst — Observatory</title>
+<link rel="stylesheet" href="/static/security.css">
+<style>
+.taxonomy-live{border-left:6px solid #7ee787}
+.taxonomy-historical{border-left:6px solid #a8b6c7}
+.taxonomy-scheduled{border-left:6px solid #eacb81}
+.taxonomy-estimated{border-left:6px solid #79c0ff}
+.taxonomy-simulated{border-left:6px solid #d2a8ff}
+.stale{opacity:.65;outline:2px dashed #ad5c57}
+.stale-note{color:#ffb1a8;font-weight:600}
+li.event{margin:8px 0}
+@keyframes pulse{from{opacity:1}to{opacity:.4}}
+.live-dot{animation:pulse 1.6s infinite alternate}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+}
+</style>
+</head>
+<body>
+<main>
+<h1>Observatory</h1>
+<p id="status" role="status">Loading…</p>
+<p>One read-only timeline across every Bifröst store (roadmap S-019).
+Every event carries a taxonomy label — <strong>live</strong> (happening
+now), <strong>historical</strong> (already recorded),
+<strong>scheduled</strong> (planned for the future),
+<strong>estimated</strong> (a projection, not a fact) or
+<strong>simulated</strong> (synthetic; hidden unless explicitly
+requested) — and a textual status, so meaning never rides on colour
+alone. A store that is missing or empty says so honestly; nothing is
+invented to fill the gap.</p>
+<p id="quiet-note" role="note">Quiet note: when quiet mode is active,
+expensive history stays withheld and heavy work stays queued; the
+timeline below keeps reporting that state in words.</p>
+
+<section id="summary-panel" aria-label="Summary, all taxonomies">
+<h2>Summary — taxonomy counts (live · historical · scheduled · estimated · simulated)</h2>
+<p id="summary-status" role="status">Summary status: loading.</p>
+<div id="summary"></div>
+</section>
+
+<section id="sources-panel" aria-label="Sources, historical record of store health">
+<h2>Sources — store status (historical)</h2>
+<p id="sources-status" role="status">Sources status: loading.</p>
+<div id="sources"></div>
+</section>
+
+<section id="timeline-panel" aria-label="Timeline, live historical and scheduled events">
+<h2>Timeline — live, historical and scheduled events</h2>
+<p id="timeline-status" role="status">Timeline status: loading.</p>
+<ul id="timeline"></ul>
+</section>
+
+<section id="dag-panel" aria-label="DAG dry run, estimated">
+<h2>DAG dry run — estimated only, executes nothing</h2>
+<p>Status text: a dry run validates and orders a declarative plan and
+reports an <em>estimated</em> resource total. It never executes a stage.</p>
+<pre id="dag-example">{"name":"example","version":"1","stages":[{"id":"a","stage_id":"echo-hash","stage_version":"1"}]}</pre>
+</section>
+
+<section id="quality-panel" aria-label="Quality profiles, historical definitions">
+<h2>Quality profiles — versioned definitions (historical)</h2>
+<p id="quality-status" role="status">Quality profiles status: loading.</p>
+<div id="quality"></div>
+</section>
+
+<section id="graph-panel" aria-label="Graph history, historical, opt-in">
+<h2>Graph history — historical, expensive, opt-in</h2>
+<p>Status text: Skein generation history is expensive to load, so it
+stays unloaded until you explicitly opt in.</p>
+<button id="graph-opt-in" type="button">Load graph history (opt in)</button>
+<p id="graph-status" role="status">Graph history status: not loaded (no opt-in yet).</p>
+<div id="graph-history"></div>
+</section>
+</main>
+<script>
+(function () {
+  "use strict";
+  var token = localStorage.getItem("bifrost_token") || "";
+  var lastData = {};
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>\"]/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]; }); }
+  function get(path) {
+    return fetch(path, { headers: token ? { "Authorization": "Bearer " + token } : {} })
+      .then(function (r) { if (!r.ok) throw new Error(path + " -> " + r.status); return r.json(); });
+  }
+  function markStale(panelId, statusId, message) {
+    var panel = document.getElementById(panelId);
+    if (panel) panel.classList.add("stale");
+    var el = document.getElementById(statusId);
+    if (el) { el.textContent = message; el.classList.add("stale-note"); }
+  }
+  function markFresh(panelId, statusId, message) {
+    var panel = document.getElementById(panelId);
+    if (panel) panel.classList.remove("stale");
+    var el = document.getElementById(statusId);
+    if (el) { el.textContent = message; el.classList.remove("stale-note"); }
+  }
+  function renderSummary(d) {
+    lastData.summary = d;
+    document.getElementById("status").textContent =
+      "Generated at " + d.generated_at + (d.stale ? " — stale (served from cache after a refresh failure)" : " — current");
+    document.getElementById("summary").innerHTML =
+      Object.keys(d.taxonomy_counts).map(function (k) {
+        return "<span>" + esc(k) + ": " + d.taxonomy_counts[k] + "</span>";
+      }).join(" · ");
+    markFresh("summary-panel", "summary-status",
+      "Summary status: current as of " + d.generated_at + ".");
+    document.getElementById("sources").innerHTML = d.sources.length
+      ? "<ul>" + d.sources.map(function (s) {
+          return "<li><strong>" + esc(s.source_store) + "</strong> — status: " +
+            esc(s.status) + ", " + s.count + " event(s)" +
+            (s.note ? " — " + esc(s.note) : "") + "</li>";
+        }).join("") + "</ul>"
+      : "<p>No sources reported.</p>";
+    markFresh("sources-panel", "sources-status", "Sources status: current.");
+  }
+  function renderTimeline(d) {
+    lastData.timeline = d;
+    document.getElementById("timeline").innerHTML = d.events.length
+      ? d.events.map(function (e) {
+          return "<li class=\"event taxonomy-" + esc(e.taxonomy) + "\">" +
+            "<strong>[" + esc(e.taxonomy) + "]</strong> " + esc(e.timestamp) +
+            " — " + esc(e.summary) + " <em>(source: " + esc(e.source_store) +
+            ", type: " + esc(e.type) + ")</em></li>";
+        }).join("")
+      : "<li>No events recorded yet — the stores are honestly empty.</li>";
+    markFresh("timeline-panel", "timeline-status",
+      "Timeline status: current, " + d.events.length + " event(s) shown, newest first.");
+  }
+  function renderQuality(d) {
+    lastData.quality = d;
+    document.getElementById("quality").innerHTML =
+      "<p>Profiles version " + esc(d.version) + ":</p><ul>" +
+      Object.keys(d.profiles).map(function (k) {
+        var p = d.profiles[k];
+        return "<li><strong>" + esc(p.name) + "</strong> — " + esc(p.description) +
+          " (model calls per document: " + p.model_calls_per_document +
+          ", coverage: " + esc(p.coverage) + ")</li>";
+      }).join("") + "</ul>";
+    markFresh("quality-panel", "quality-status", "Quality profiles status: current.");
+  }
+  get("/api/observatory").then(renderSummary).catch(function (e) {
+    markStale("summary-panel", "summary-status",
+      "Summary status: stale — disconnected (" + e.message + "). Showing last known data if any.");
+    markStale("sources-panel", "sources-status", "Sources status: stale — disconnected.");
+    document.getElementById("status").textContent = "Observatory disconnected: " + e.message;
+  });
+  get("/api/observatory/timeline").then(renderTimeline).catch(function (e) {
+    markStale("timeline-panel", "timeline-status",
+      "Timeline status: stale — disconnected (" + e.message + "). Showing last known data if any.");
+  });
+  get("/api/observatory/quality-profiles").then(renderQuality).catch(function (e) {
+    markStale("quality-panel", "quality-status",
+      "Quality profiles status: stale — disconnected (" + e.message + ").");
+  });
+  document.getElementById("graph-opt-in").addEventListener("click", function () {
+    document.getElementById("graph-status").textContent = "Graph history status: loading after explicit opt-in…";
+    get("/api/observatory/graph-history?opt_in=1").then(function (d) {
+      document.getElementById("graph-history").innerHTML = d.generations.length
+        ? "<ul>" + d.generations.map(function (g) {
+            return "<li>[historical] <strong>" + esc(g.id) + "</strong> — status: " +
+              esc(g.status) + ", created " + esc(g.created_at) +
+              ", published " + esc(g.published_at || "never") + "</li>";
+          }).join("") + "</ul>"
+        : "<p>No generations on disk — reported honestly, none invented.</p>";
+      markFresh("graph-panel", "graph-status",
+        "Graph history status: current, " + d.count + " generation(s), current pointer: " + (d.current || "none") + ".");
+    }).catch(function (e) {
+      markStale("graph-panel", "graph-status",
+        "Graph history status: stale — disconnected or refused (" + e.message + ").");
+    });
+  });
+})();
+</script>
+</body>
+</html>

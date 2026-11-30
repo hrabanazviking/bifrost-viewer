@@ -97,6 +97,12 @@ GET  /api/longhouse/search?q=...    S-016 search projects, tasks, linked documen
 POST /api/longhouse/events/{id}/corroborate  S-016 corroborate a provisional agent-reported status event
 GET  /api/federation/v1/openapi.json  S-018 OpenAPI document for the versioned federation API
 POST /api/federation/v1/call         S-018 dispatch one federation method (federation API key, separate from owner token)
+GET  /api/observatory               S-019 Observatory summary (per-source status + taxonomy counts, cached)
+GET  /api/observatory/timeline      S-019 unified cross-store timeline (?taxonomy=&limit=&include_simulated=)
+POST /api/observatory/dag/dry-run   S-019 validate + order a declarative DAG (dry run; executes nothing)
+GET  /api/observatory/quality-profiles  S-019 versioned quality-mode profiles (roadmap 5.5)
+GET  /api/observatory/graph-history S-019 expensive Skein generation history (explicit ?opt_in=1 only)
+GET  /observatory                   S-019 Observatory page
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -3078,6 +3084,81 @@ def federation_call(request: Request, payload: dict = Body(...)):
     return orj(out)
 
 
+# --- Observatory (roadmap S-019, Phase 10; sections 14, 16.3, 3.2/3.3, 5.4/5.5) ---
+# Unified read-only timeline over every store (jobs, watchtower,
+# provider/secret audit, federation, longhouse, backups, Skein
+# generations). Real collectors never emit "simulated"; simulated
+# entries stay excluded unless explicitly requested. Graph history
+# is expensive and opt-in only. Lazy-loaded like the Longhouse.
+
+_observatory_lib_cache: dict = {}
+
+
+def _observatory_lib():
+    if "module" not in _observatory_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "observatory", PROJECT / "scripts" / "observatory.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _observatory_lib_cache["module"] = module
+    return _observatory_lib_cache["module"]
+
+
+@app.get("/api/observatory")
+@safely("observatory_summary")
+def observatory_summary(_=Depends(require_token)):
+    payload, stale = _observatory_lib().cached_timeline()
+    return orj({"sources": payload["sources"],
+                "taxonomy_counts": payload["taxonomy_counts"],
+                "generated_at": payload["generated_at"],
+                "event_count": len(payload["events"]), "stale": stale})
+
+
+@app.get("/api/observatory/timeline")
+@safely("observatory_timeline")
+def observatory_timeline(taxonomy: str = None, limit: int = 200,
+                         include_simulated: bool = False,
+                         _=Depends(require_token)):
+    lib = _observatory_lib()
+    try:
+        out = lib.collect_timeline(limit=limit, taxonomy=taxonomy,
+                                   include_simulated=include_simulated)
+    except lib.ObservatoryError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    return orj(out)
+
+
+@app.post("/api/observatory/dag/dry-run")
+@safely("observatory_dag_dry_run")
+def observatory_dag_dry_run(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _observatory_lib()
+    try:
+        out = lib.dry_run_plan(payload or {})
+    except lib.ObservatoryError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+    return orj(out)
+
+
+@app.get("/api/observatory/quality-profiles")
+@safely("observatory_quality_profiles")
+def observatory_quality_profiles(_=Depends(require_token)):
+    lib = _observatory_lib()
+    return orj({"version": lib.QUALITY_PROFILES_VERSION,
+                "profiles": lib.QUALITY_PROFILES})
+
+
+@app.get("/api/observatory/graph-history")
+@safely("observatory_graph_history")
+def observatory_graph_history(opt_in: int = 0, _=Depends(require_token)):
+    lib = _observatory_lib()
+    try:
+        out = lib.graph_history(opt_in=bool(opt_in))
+    except lib.ObservatoryError as exc:
+        raise HTTPException(403, detail=f"{exc.code}: {exc.message}") from None
+    return orj(out)
+
+
 @app.get("/watchtower")
 def watchtower_page():
     return FileResponse(PROJECT / "static" / "watchtower.html")
@@ -3087,6 +3168,11 @@ def watchtower_page():
 @app.get("/longhouse")
 def longhouse_page():
     return FileResponse(PROJECT / "static" / "longhouse.html")
+
+
+@app.get("/observatory")
+def observatory_page():
+    return FileResponse(PROJECT / "static" / "observatory.html")
 
 
 @app.get("/jobs")

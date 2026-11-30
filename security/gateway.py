@@ -91,6 +91,12 @@ class SecurityGateway:
             peer = scope.get("client", ("", 0))[0]
             store.spend("discovery:" + digest(peer), window + ":discovery", store.limits["discovery_requests_per_hour"])
             return False
+        if scope["path"].startswith("/api/federation/v1/"):
+            # S-018: federation endpoints authenticate with their own
+            # per-app API key (separate from owner/security tokens);
+            # the endpoint performs that auth. Still budget globally.
+            self._global_budget(store, str(int(time.time() // 3600)))
+            return False
         if not scope["path"].startswith("/api/"):
             return False
         peer, window = scope.get("client", ("", 0))[0], str(int(time.time() // 3600))

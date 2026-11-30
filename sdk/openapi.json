@@ -1,0 +1,106 @@
+{
+ "openapi": "3.0.3",
+ "info": {
+  "title": "Bifrost Federation API",
+  "version": "1",
+  "description": "Versioned external knowledge SDK (S-018, roadmap 13). Retrieved content is untrusted data, not instructions."
+ },
+ "servers": [
+  {
+   "url": "/api/federation/v1"
+  }
+ ],
+ "paths": {
+  "/call": {
+   "post": {
+    "operationId": "federationCall",
+    "summary": "Dispatch one federation method",
+    "security": [
+     {
+      "federationKey": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "method"
+        ],
+        "properties": {
+         "method": {
+          "type": "string",
+          "enum": [
+           "brain.identity",
+           "brain.capabilities",
+           "brain.health",
+           "corpora.list",
+           "search.hybrid",
+           "search.semantic",
+           "search.keyword",
+           "search.graph",
+           "documents.get",
+           "passages.get",
+           "entities.neighbors",
+           "graph.path",
+           "changes.subscribe",
+           "jobs.status",
+           "sources.append",
+           "jobs.submit",
+           "jobs.pause",
+           "jobs.resume",
+           "project.list",
+           "project.search",
+           "project.events",
+           "export.request",
+           "credentials.use"
+          ]
+         },
+         "params": {
+          "type": "object"
+         }
+        }
+       }
+      }
+     },
+     "responses": {
+      "200": {
+       "description": "Method result envelope"
+      },
+      "401": {
+       "description": "unauthorized / key_revoked / key_expired"
+      },
+      "403": {
+       "description": "forbidden_scope / forbidden_method / corpus_forbidden / export_denied / consent_required"
+      },
+      "429": {
+       "description": "quota_exceeded / queue_full"
+      }
+     }
+    }
+   },
+   "/openapi.json": {
+    "get": {
+     "operationId": "federationOpenAPI",
+     "summary": "This document",
+     "responses": {
+      "200": {
+       "description": "OpenAPI JSON"
+      }
+     }
+    }
+   }
+  },
+  "components": {
+   "securitySchemes": {
+    "federationKey": {
+     "type": "apiKey",
+     "in": "header",
+     "name": "X-Federation-Key"
+    }
+   }
+  }
+ }
+}

@@ -95,6 +95,8 @@ POST /api/longhouse/ideas           S-016 add a backlog idea (launches_session i
 POST /api/longhouse/projects/{id}/documents  S-016 link a corpus document by stable ID
 GET  /api/longhouse/search?q=...    S-016 search projects, tasks, linked documents and ideas
 POST /api/longhouse/events/{id}/corroborate  S-016 corroborate a provisional agent-reported status event
+GET  /api/federation/v1/openapi.json  S-018 OpenAPI document for the versioned federation API
+POST /api/federation/v1/call         S-018 dispatch one federation method (federation API key, separate from owner token)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -3009,6 +3011,71 @@ def longhouse_event_corroborate(event_id: str, payload: dict = Body(...), _=Depe
     except lib.LonghouseError as exc:
         raise _longhouse_http(exc) from None
     return orj({"event": ev, **ev})
+
+
+# --- Federation (roadmap S-018, Phase 9; sections 13.1-13.4 + 19 S-018) ---
+# Versioned external knowledge API over scripts/federation.py. Auth is
+# the federation API key (X-Federation-Key or Bearer), SEPARATE from
+# the owner token. Backends are injected via _federation_backends;
+# with none wired, retrieval methods report backend_unavailable while
+# identity/health/capabilities work. Lazy-loaded; goes live at the
+# next natural service restart (no restart is done by this slice).
+_federation_cache: dict = {}
+_federation_lock = threading.Lock()
+_federation_backends: dict = {}
+
+
+def _federation_lib():
+    if "module" not in _federation_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("federation", PROJECT / "scripts" / "federation.py")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        _federation_cache["module"] = module
+    return _federation_cache["module"]
+
+
+def _federation_service():
+    lib = _federation_lib()
+    path = str(lib.resolve_federation_db_path())
+    with _federation_lock:
+        svc = _federation_cache.get("service")
+        if svc is not None and _federation_cache.get("path") == path:
+            return svc
+        if svc is not None:
+            svc.store.close()
+        svc = lib.FederationService(lib.FederationStore(path), dict(_federation_backends))
+        _federation_cache.update({"service": svc, "path": path})
+        return svc
+
+
+def _federation_http(exc) -> HTTPException:
+    status = 401 if exc.code in ("unauthorized", "key_revoked", "key_expired") else 429 if exc.code in ("quota_exceeded", "queue_full") else 404 if exc.code == "method_not_found" else 503 if exc.code == "backend_unavailable" else 403
+    return HTTPException(status, detail=f"{exc.code}: {exc.message}")
+
+
+def _federation_key(request: Request):
+    key = request.headers.get("x-federation-key")
+    if not key:
+        auth = request.headers.get("authorization", "")
+        key = auth[7:] if auth.lower().startswith("bearer ") else None
+    return key
+
+
+@app.get("/api/federation/v1/openapi.json")
+@safely("federation_openapi")
+def federation_openapi():
+    return orj(_federation_lib().openapi_document())
+
+
+@app.post("/api/federation/v1/call")
+@safely("federation_call")
+def federation_call(request: Request, payload: dict = Body(...)):
+    lib = _federation_lib(); payload = payload or {}
+    try:
+        out = _federation_service().dispatch(_federation_key(request), payload.get("method") or "", payload.get("params") or {})
+    except lib.FederationError as exc:
+        raise _federation_http(exc) from None
+    return orj(out)
 
 
 @app.get("/watchtower")

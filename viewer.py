@@ -242,6 +242,16 @@ SKEIN_HEARTBEAT_SEC = float(os.environ.get("VIEWER_SKEIN_HEARTBEAT_SEC", "20"))
 SKEIN_STALL_AFTER_SEC = int(os.environ.get("VIEWER_SKEIN_STALL_AFTER_SEC", "600"))
 SKEIN_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_SKEIN_STAGE_CEILING_SEC", "3600"))
 SKEIN_MAX_STALL_KILLS = int(os.environ.get("VIEWER_SKEIN_MAX_STALL_KILLS", "2"))
+# Skein builder selector: "v2" selects the `skein build-v2` CLI verb; any
+# other value keeps the original `skein build`. Flip via .env + restart —
+# no code edit needed.
+SKEIN_BUILDER = os.environ.get("VIEWER_SKEIN_BUILDER", "v1").strip().lower()
+
+
+def _skein_build_argv() -> list[str]:
+    if SKEIN_BUILDER == "v2":
+        return ["uv", "run", "skein", "build-v2"]
+    return ["uv", "run", "skein", "build"]
 EDGE_LABEL_TERMS = int(os.environ.get("VIEWER_EDGE_LABEL_TERMS", "4"))
 OLLAMA_URL = os.environ["VIEWER_OLLAMA_URL"]
 EMBED_MODEL = os.environ["VIEWER_EMBED_MODEL"]
@@ -1779,7 +1789,7 @@ def skein_build(force: bool = False, _=Depends(require_token)):
     now = time.time()
     with open(log_path, "w") as log_file:
         new = subprocess.Popen(
-            ["uv", "run", "skein", "build"],
+            _skein_build_argv(),
             cwd=str(SKEIN_DIR),
             stdout=log_file, stderr=subprocess.STDOUT,
         )

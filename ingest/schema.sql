@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     tsv          tsvector GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
     char_start   INT,
     char_end     INT,
+    content_hash TEXT,
     UNIQUE (document_id, chunk_index)
 );
 
@@ -27,6 +28,8 @@ CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw
     ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_gin
     ON chunks USING gin (tsv);
+CREATE INDEX IF NOT EXISTS chunks_content_hash_idx
+    ON chunks (content_hash);
 CREATE INDEX IF NOT EXISTS chunks_document_idx
     ON chunks (document_id);
 CREATE INDEX IF NOT EXISTS documents_source_idx

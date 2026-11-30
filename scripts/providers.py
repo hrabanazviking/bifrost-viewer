@@ -84,12 +84,20 @@ TRANSPORT = "transport"
 BUDGET_EXHAUSTED = "budget_exhausted"
 EMBEDDING_MISMATCH = "embedding_mismatch"
 QUEUE_FULL = "queue_full"
+# S-009 (OpenRouter sample mode) additions, same stable-code style:
+CLOUD_NOT_OPTED_IN = "cloud_not_opted_in"  # 4.2 strict no-cloud default
+CONSENT_REQUIRED = "consent_required"      # 4.2 consent preflight, none on file
+CONSENT_MISMATCH = "consent_mismatch"      # consent bound to another manifest
+SAMPLE_LIMIT = "sample_limit"              # S-009 sample-mode hard caps
+PRIVACY_UNAVAILABLE = "privacy_unavailable"  # 4.2 ZDR required, not honor-able
 
 ERROR_KINDS = {
     TIMEOUT, RATE_LIMITED, SERVER_ERROR, AUTH, INSUFFICIENT_BALANCE,
     UNSUPPORTED_MODEL, UNSUPPORTED_FORMAT, SCHEMA_FAILURE,
     OVERSIZED_CONTEXT, CANCELLED, SAFETY_REFUSAL, TRANSPORT,
     BUDGET_EXHAUSTED, EMBEDDING_MISMATCH, QUEUE_FULL,
+    CLOUD_NOT_OPTED_IN, CONSENT_REQUIRED, CONSENT_MISMATCH,
+    SAMPLE_LIMIT, PRIVACY_UNAVAILABLE,
 }
 # Kinds worth a bounded retry on the same provider (4.2). Auth is never
 # retried with the same credentials; schema/budget/mismatch move along
@@ -627,6 +635,12 @@ class BudgetLedger:
         ts = time.time()
         day, month = self._periods(ts)
         with self._conn() as conn:
+            # Idempotent per request_id: a provider adapter (S-009) and
+            # the executor may both record the same response's cost;
+            # the response is charged exactly once either way.
+            if conn.execute("SELECT 1 FROM charges WHERE request_id = ?",
+                            (request_id,)).fetchone():
+                return
             conn.execute(
                 "INSERT INTO charges (ts, day, month, job_id, request_id,"
                 " provider, model, amount) VALUES (?,?,?,?,?,?,?,?)",

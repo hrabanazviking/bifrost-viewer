@@ -59,6 +59,13 @@ POST /api/watchtower/sources/{source_id}/resume  S-011 resume a paused source
 POST /api/watchtower/sources/{source_id}/disable  S-011 disable a source
 POST /api/watchtower/sources/{source_id}/enable  S-011 enable a source
 POST /api/watchtower/sources/{source_id}/schedule  S-011 set a source scan interval
+GET  /api/workspace/drafts          S-012 list workspace drafts
+POST /api/workspace/drafts          S-012 create a draft (blank, file or corpus source)
+GET  /api/workspace/drafts/{draft_id}  S-012 draft detail + revisions
+POST /api/workspace/drafts/{draft_id}/revisions  S-012 append a revision (optimistic concurrency)
+GET  /api/workspace/drafts/{draft_id}/diff  S-012 unified diff between revisions
+GET  /api/workspace/drafts/{draft_id}/source-check  S-012 verify source unchanged (recorded hash)
+POST /api/workspace/drafts/{draft_id}/publish  S-012 publish via versioned Ingest payload (authorized only)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -2231,6 +2238,174 @@ def watchtower_schedule(source_id: str, payload: dict = Body(default={}),
         raise _watchtower_http(exc) from None
     return orj({"source": _wt_source_view(store, source),
                 **_wt_source_view(store, source)})
+
+
+# --- Bifrost Workspace (roadmap S-012, Phase 6; sections 9.1/9.2 + 19 S-012) ---
+# Draft/version editing over scripts/workspace.py: drafts live ONLY in the
+# workspace SQLite DB; corpus and source files are read-only. Publishing
+# produces a versioned payload and queues it through the existing Ingest
+# text machinery -- it never writes the corpus itself.
+
+_workspace_store_cache: dict = {}
+_workspace_store_lock = threading.Lock()
+_workspace_lib_cache: dict = {}
+
+
+def _workspace_lib():
+    if "module" not in _workspace_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "workspace", PROJECT / "scripts" / "workspace.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _workspace_lib_cache["module"] = module
+    return _workspace_lib_cache["module"]
+
+
+def _workspace_store():
+    lib = _workspace_lib()
+    path = str(lib.resolve_workspace_db_path())
+    with _workspace_store_lock:
+        cached = _workspace_store_cache.get("store")
+        if cached is not None and _workspace_store_cache.get("path") == path:
+            return cached
+        if cached is not None:
+            cached.close()
+        store = lib.WorkspaceStore(path)
+        _workspace_store_cache.update({"store": store, "path": path})
+        return store
+
+
+def _workspace_http(exc) -> HTTPException:
+    status = 404 if exc.code in ("draft_not_found", "revision_not_found", "source_file_not_found") else 409 if exc.code == "revision_conflict" else 403 if exc.code == "publish_not_authorized" else 400
+    return HTTPException(status, detail=f"{exc.code}: {exc.message}")
+
+
+def _workspace_or_404(draft_id: str):
+    lib = _workspace_lib()
+    try:
+        return _workspace_store().get_draft(draft_id)
+    except lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+
+
+def _ws_draft_view(store, draft):
+    revisions = store.list_revisions(draft["id"])
+    return {**draft, "revisions": revisions, "revision_count": len(revisions)}
+
+
+@app.get("/api/workspace/drafts")
+@safely("workspace_drafts_list")
+def workspace_drafts_list(_=Depends(require_token)):
+    store = _workspace_store()
+    drafts = [_ws_draft_view(store, d) for d in store.list_drafts()]
+    return orj({"drafts": drafts, "count": len(drafts)})
+
+
+@app.post("/api/workspace/drafts")
+@safely("workspace_draft_create")
+def workspace_draft_create(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _workspace_lib()
+    store = _workspace_store()
+    payload = payload or {}
+    try:
+        if payload.get("source_file"):
+            draft = store.create_draft_from_file(payload["source_file"], title=payload.get("title"))
+            if payload.get("content") is not None:
+                draft = store.get_draft(draft["id"])
+        elif payload.get("source_document_id") is not None:
+            doc_id = payload["source_document_id"]
+            with db_conn() as conn, conn.cursor() as cur:
+                cur.execute("SELECT title FROM documents WHERE id = %s", (doc_id,))
+                doc_row = cur.fetchone()
+                if not doc_row:
+                    raise HTTPException(404, detail="document_not_found: no such corpus document")
+                cur.execute("SELECT text FROM chunks WHERE document_id = %s ORDER BY chunk_index", (doc_id,))
+                chunk_rows = cur.fetchall()
+            text = "".join((r[0] or "") for r in chunk_rows)
+            import hashlib as _hl
+            draft = store.create_draft(payload.get("title") or doc_row[0] or "Untitled", text, source_kind="corpus", source_ref=str(doc_id), source_hash=_hl.sha256(text.encode("utf-8")).hexdigest())
+        else:
+            draft = store.create_draft(payload.get("title") or "Untitled", payload.get("content") or "", source_kind=payload.get("source_kind") or "blank", source_ref=payload.get("source_ref"), source_hash=payload.get("source_hash"))
+    except lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+    return orj({"draft": _ws_draft_view(store, draft), **_ws_draft_view(store, draft)})
+
+
+@app.get("/api/workspace/drafts/{draft_id}")
+@safely("workspace_draft_detail")
+def workspace_draft_detail(draft_id: str, _=Depends(require_token)):
+    store = _workspace_store()
+    draft = _workspace_or_404(draft_id)
+    return orj({"draft": _ws_draft_view(store, draft), **_ws_draft_view(store, draft)})
+
+
+@app.post("/api/workspace/drafts/{draft_id}/revisions")
+@safely("workspace_revision_create")
+def workspace_revision_create(draft_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _workspace_lib()
+    store = _workspace_store()
+    payload = payload or {}
+    if payload.get("base_rev") is None:
+        raise HTTPException(400, detail="missing_base_rev: revisions need base_rev")
+    try:
+        revision = store.add_revision(draft_id, payload.get("content") or "", int(payload["base_rev"]), note=payload.get("note"))
+    except lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+    return orj({"revision": revision, **revision})
+
+
+@app.get("/api/workspace/drafts/{draft_id}/diff")
+@safely("workspace_diff")
+def workspace_diff(draft_id: str, from_rev: int = 1, to_rev: int = None, _=Depends(require_token)):
+    lib = _workspace_lib()
+    store = _workspace_store()
+    draft = _workspace_or_404(draft_id)
+    try:
+        result = store.diff(draft_id, int(from_rev), int(to_rev) if to_rev is not None else draft["current_rev"])
+    except lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+    return orj(result)
+
+
+@app.get("/api/workspace/drafts/{draft_id}/source-check")
+@safely("workspace_source_check")
+def workspace_source_check(draft_id: str, _=Depends(require_token)):
+    store = _workspace_store()
+    draft = _workspace_or_404(draft_id)
+    if draft["source_kind"] == "file":
+        unchanged = store.verify_source_unchanged(draft_id)
+        return orj({"draft_id": draft_id, "source_kind": "file", "source_ref": draft.get("source_ref"), "source_hash": draft.get("source_hash"), "recorded_hash": draft.get("source_hash"), "unchanged": unchanged, "verified": unchanged})
+    return orj({"draft_id": draft_id, "source_kind": draft["source_kind"], "source_ref": draft.get("source_ref"), "source_hash": draft.get("source_hash"), "recorded_hash": draft.get("source_hash"), "unchanged": None, "verified": None})
+
+
+@app.post("/api/workspace/drafts/{draft_id}/publish")
+@safely("workspace_publish")
+def workspace_publish(draft_id: str, payload: dict = Body(default={}), request: Request = None, principal=Depends(require_token)):
+    lib = _workspace_lib()
+    store = _workspace_store()
+    payload = payload or {}
+    authorized = payload.get("authorized") is True
+    try:
+        pub = store.publish_payload(draft_id, payload.get("rev"), authorized=authorized)
+    except lib.WorkspaceError as exc:
+        raise _workspace_http(exc) from None
+    result = {"status": "publish_payload_ready", "payload": pub, **pub}
+    # Queue through the existing ingest_text machinery when feasible.
+    try:
+        title = (pub["title"] or "Untitled")[:200]
+        text = pub["text"]
+        if text.strip() and "\x00" not in text and len(text) <= 200000:
+            idem = request.headers.get("Idempotency-Key") if request is not None else None
+            queued = get_ingest_queue().submit(principal, "text", {"title": title, "text": text}, idem)
+            result["status"] = "queued"
+            result["ingest"] = queued
+            result["ingest_job_id"] = queued.get("job_id")
+            result["job_id"] = queued.get("job_id")
+    except Exception as exc:  # noqa: BLE001 - payload stays ready if queue unavailable
+        log.warning("workspace publish queue failed for %s: %s", draft_id, exc)
+        result["ingest_error"] = str(exc)
+    return orj(result)
 
 
 @app.get("/watchtower")

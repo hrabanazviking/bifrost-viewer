@@ -1,0 +1,172 @@
+{
+  "timestamp_utc": "2026-11-30T11:55:46.979347+00:00",
+  "machine": "purplelongship",
+  "load_avg_at_start": [
+    17.84,
+    17.02,
+    15.1
+  ],
+  "queries": [
+    "Heathen Third Path",
+    "how does the graph builder cluster chunks",
+    "Viking hip hop scene",
+    "Runpod pod deployment checklist",
+    "second brain backup strategy",
+    "sei\u00f0r ritual practice",
+    "Gufo inference engine quantization",
+    "federation API key permissions"
+  ],
+  "method": {
+    "sql_n": 30,
+    "sql_warmups": 3,
+    "http_n": 15,
+    "http_warmups": 2,
+    "graph_runs": 3,
+    "federation_n": 30
+  },
+  "corpus": {
+    "documents": 5940,
+    "chunks": 119226
+  },
+  "pg": {
+    "hnsw.ef_search": "40"
+  },
+  "sql": {
+    "sql_vector_nn_top60": {
+      "n": 30,
+      "p50_ms": 13.851,
+      "p95_ms": 20.38,
+      "p99_ms": 22.276,
+      "min_ms": 4.335,
+      "max_ms": 22.53,
+      "mean_ms": 12.711
+    },
+    "sql_fts_top60": {
+      "n": 30,
+      "p50_ms": 8.303,
+      "p95_ms": 41.533,
+      "p99_ms": 50.124,
+      "min_ms": 2.212,
+      "max_ms": 52.763,
+      "mean_ms": 12.507
+    },
+    "sql_hybrid_full": {
+      "n": 30,
+      "p50_ms": 27.082,
+      "p95_ms": 57.04,
+      "p99_ms": 63.186,
+      "min_ms": 7.298,
+      "max_ms": 63.958,
+      "mean_ms": 26.645
+    },
+    "sql_doc_fetch_plus_chunks": {
+      "n": 30,
+      "p50_ms": 180.166,
+      "p95_ms": 201.809,
+      "p99_ms": 204.765,
+      "min_ms": 131.522,
+      "max_ms": 205.867,
+      "mean_ms": 176.682
+    },
+    "ollama_embed_call": {
+      "n": 8,
+      "p50_ms": 120.039,
+      "p95_ms": 209.797,
+      "p99_ms": 245.499,
+      "min_ms": 90.735,
+      "max_ms": 254.424,
+      "mean_ms": 130.829
+    }
+  },
+  "sql_meta": {
+    "doc_fetch_document_id": 55,
+    "doc_fetch_chunk_count": 6072
+  },
+  "load_avg_after_sql": [
+    17.73,
+    17.04,
+    15.14
+  ],
+  "http_search_live_viewer": {
+    "n": 15,
+    "p50_ms": 213.924,
+    "p95_ms": 276.081,
+    "p99_ms": 292.837,
+    "min_ms": 131.631,
+    "max_ms": 297.027,
+    "mean_ms": 216.006,
+    "status_codes": {
+      "200": 31
+    },
+    "credential_source": "security-store owner_token (env legacy token expired)"
+  },
+  "graph_load": {
+    "file": "graph_v3_119206_119206.json",
+    "bytes": 91384498,
+    "sha256_first16": "47f02b9ed3e8a632",
+    "top_level_keys": [
+      "chunk",
+      "document"
+    ],
+    "read_parse": {
+      "n": 3,
+      "p50_ms": 4216.375,
+      "p95_ms": 4391.542,
+      "p99_ms": 4407.112,
+      "min_ms": 3667.592,
+      "max_ms": 4411.005,
+      "mean_ms": 4098.324
+    }
+  },
+  "federation_component": {
+    "n": 30,
+    "p50_ms": 0.052,
+    "p95_ms": 0.444,
+    "p99_ms": 1.233,
+    "min_ms": 0.05,
+    "max_ms": 1.434,
+    "mean_ms": 0.123,
+    "label": "component latency (fixture backend, temp store) \u2014 NOT live-corpus federation"
+  },
+  "records": {
+    "graph_builds_from_records": [
+      {
+        "fingerprint": "v3_118896_118896",
+        "file": "build_status_v3_118896_118896.json",
+        "duration_s": 2379.6,
+        "stall_kills": 0
+      },
+      {
+        "fingerprint": "v3_119197_119197",
+        "file": "build_status_v3_119197_119197.json",
+        "duration_s": 1566.9,
+        "stall_kills": 0
+      },
+      {
+        "fingerprint": "v3_118863_118863",
+        "file": "build_status_v3_118863_118863.json",
+        "duration_s": 900.1,
+        "stall_kills": null
+      },
+      {
+        "fingerprint": "v3_117312_117312",
+        "file": "build_status_v3_117312_117312.json",
+        "duration_s": 882.2,
+        "stall_kills": null
+      },
+      {
+        "fingerprint": "v3_118875_118875",
+        "file": "build_status_v3_118875_118875.json",
+        "duration_s": 864.0,
+        "stall_kills": null
+      }
+    ],
+    "graph_build_records_total": 346,
+    "ingest_throughput": "NOT MEASURED \u2014 no per-batch ingest duration/throughput records found in logs/ or .cache; no synthetic ingest run was performed (per campaign rules)."
+  },
+  "load_avg_at_end": [
+    17.58,
+    17.05,
+    15.19
+  ]
+}

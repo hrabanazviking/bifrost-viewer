@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bifröst — Backup Vault</title>
+<link rel="stylesheet" href="/static/security.css">
+</head>
+<body>
+<main>
+<h1>Backup Vault</h1>
+<p id="status" role="status">Loading…</p>
+<p>Manual save, verify, and restore <em>preview</em> for the Second Brain
+restore vault (roadmap S-002). A restore never overwrites the live
+corpus: rehearsals and restores land in a new scratch database, and a
+live switch needs a second explicit owner confirmation plus a
+pre-restore backup.</p>
+<p><button id="create" type="button">Back Up Now (full vault)</button>
+<button id="refresh" type="button">Refresh list</button></p>
+<p id="job"></p>
+<section id="vaults"></section>
+<pre id="detail"></pre>
+</main>
+<script src="/static/backups.js"></script>
+</body>
+</html>

@@ -33,6 +33,8 @@ GET  /api/admin/ingest/status       owner queue and inbox recovery diagnostics
 POST /api/admin/ingest/jobs/{job_id}/retry  bounded owner retry of retained failure
 GET  /api/gpu                       nvidia-smi snapshot (cached 1.5 s)
 GET  /api/kg/status                 legacy llama-per-chunk batch progress (kept for comparison)
+GET  /api/backups                   S-002 vault list; POST starts a manual full backup
+GET  /api/backups/{name}/restore-preview  read-only restore preview (scratch target only)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -1485,6 +1487,97 @@ def kg_status(_=Depends(require_token)):
                 "entities": n_e, "relations": n_r,
                 "pct": round(100.0 * done / total, 1) if total else 0.0})
 
+
+
+# ─── backup vault (roadmap S-002, Phase 1) ───────────────────────────────
+# Manual save / verify / restore-preview surface over scripts/backup_vault.py.
+# Restore from this surface is PREVIEW ONLY: the library restores into a new
+# scratch database, never over the live corpus, and a live switch needs a
+# second explicit owner confirmation (roadmap §7.5).
+
+_backup_job: dict = {"running": False, "stage": "idle"}
+_backup_job_lock = threading.Lock()
+
+
+def _backup_lib():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "backup_vault", PROJECT / "scripts" / "backup_vault.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _vault_dir(name: str) -> Path:
+    lib = _backup_lib()
+    if "/" in name or "\\" in name or not name.startswith(lib.VAULT_PREFIX):
+        raise HTTPException(400, detail="invalid vault name")
+    path = lib.default_backup_root() / name
+    if not path.is_dir():
+        raise HTTPException(404, detail="vault not found")
+    return path
+
+
+@app.get("/api/backups/status")
+@safely("backups_status")
+def backups_status(_=Depends(require_token)):
+    with _backup_job_lock:
+        return orj(dict(_backup_job))
+
+
+@app.get("/api/backups")
+@safely("backups_list")
+def backups_list(_=Depends(require_token)):
+    lib = _backup_lib()
+    return orj({"root": str(lib.default_backup_root()),
+                "vaults": lib.list_vaults(lib.default_backup_root())})
+
+
+@app.post("/api/backups")
+@safely("backups_create")
+def backups_create(_=Depends(require_token)):
+    """Manual 'Back Up Now': full vault creation in a background thread."""
+    with _backup_job_lock:
+        if _backup_job["running"]:
+            return orj({"started": False, "reason": "a backup is already running",
+                        **_backup_job})
+        _backup_job.update({"running": True, "stage": "creating",
+                            "error": None, "vault": None})
+
+    def _work():
+        try:
+            lib = _backup_lib()
+            result = lib.create_vault(PROJECT)
+            with _backup_job_lock:
+                _backup_job.update({"running": False, "stage": "done",
+                                    "vault": result["name"]})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("backup create failed: %s", exc)
+            with _backup_job_lock:
+                _backup_job.update({"running": False, "stage": "failed",
+                                    "error": type(exc).__name__})
+
+    threading.Thread(target=_work, daemon=True, name="bifrost-backup").start()
+    return orj({"started": True, "stage": "creating"})
+
+
+@app.post("/api/backups/{name}/verify")
+@safely("backups_verify")
+def backups_verify(name: str, _=Depends(require_token)):
+    lib = _backup_lib()
+    return orj(lib.verify_vault(_vault_dir(name)))
+
+
+@app.get("/api/backups/{name}/restore-preview")
+@safely("backups_restore_preview")
+def backups_restore_preview(name: str, _=Depends(require_token)):
+    lib = _backup_lib()
+    return orj(lib.restore_preview(_vault_dir(name)))
+
+
+@app.get("/backups")
+def backups_page():
+    return FileResponse(PROJECT / "static" / "backups.html")
 
 @app.get("/")
 def root():

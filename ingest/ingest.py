@@ -30,6 +30,9 @@ MODULE_DIR = Path(__file__).resolve().parent
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 from embedding import embed_all  # noqa: E402
+from embedding_identity import (  # noqa: E402
+    EmbeddingIdentityMismatch, ensure_embedding_identity,
+)
 from recovery import (  # noqa: E402
     ConfigurationFailure, InputFailure, check_source, database_retry,
     failure, progress, required, setting, source_signature,
@@ -214,6 +217,22 @@ def chunk_content_hash(text: str) -> str:
     return hashlib.md5(text.encode()).hexdigest()
 
 
+def enforce_embedding_identity() -> dict:
+    """H6: refuse (hard error, before any vector is stored) when the
+    configured embed model differs from the identity recorded in
+    embedding_identity; on a fresh DB, record the configured one.
+    Mirrors the S-008 EmbeddingIdentity refusal pattern."""
+    dimension = _target_dimension()
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding_model text")
+        try:
+            result = ensure_embedding_identity(cur, EMBED_MODEL, dimension)
+        except EmbeddingIdentityMismatch as exc:
+            raise ConfigurationFailure(str(exc)) from exc
+        conn.commit()
+    return result
+
+
 def _persist(record: tuple, texts: list[str], embeddings: list[list[float]]) -> int:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -227,8 +246,8 @@ def _persist(record: tuple, texts: list[str], embeddings: list[list[float]]) -> 
             return cur.fetchone()[0]
         doc_id = inserted[0]
         cur.executemany(
-            "INSERT INTO chunks (document_id, chunk_index, text, embedding, content_hash) VALUES (%s, %s, %s, %s, %s)",
-            [(doc_id, i, text, embedding, chunk_content_hash(text)) for i, (text, embedding) in enumerate(zip(texts, embeddings, strict=True))],
+            "INSERT INTO chunks (document_id, chunk_index, text, embedding, content_hash, embedding_model) VALUES (%s, %s, %s, %s, %s, %s)",
+            [(doc_id, i, text, embedding, chunk_content_hash(text), EMBED_MODEL) for i, (text, embedding) in enumerate(zip(texts, embeddings, strict=True))],
         )
         conn.commit()
     return doc_id
@@ -238,6 +257,7 @@ def _persist(record: tuple, texts: list[str], embeddings: list[list[float]]) -> 
 def add(source: str) -> None:
     """Ingest a stable file or public URL with atomic, idempotent DB retries."""
     required(DB_URL, OLLAMA_URL, EMBED_MODEL)
+    database_retry(enforce_embedding_identity)
     signature = source_signature(source)
     progress("parsing", .05)
     title, content_type, texts = parse_source(source)

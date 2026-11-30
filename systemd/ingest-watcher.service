@@ -1,7 +1,8 @@
 [Unit]
 Description=Second-brain inbox ingestion with durable retries
 After=network.target
-StartLimitIntervalSec=0
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

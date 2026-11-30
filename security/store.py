@@ -124,6 +124,16 @@ class SecurityStore:
     def owner_token(self) -> str:
         return self.setting("launcher_token")
 
+    def is_expired_legacy_token(self, token: str) -> bool:
+        """True only when `token` is this store's legacy key and its grace
+        period has expired. Any other token (owner, AI key, unknown, empty)
+        is not classified here — callers must not treat False as "valid"."""
+        if not token:
+            return False
+        with self.transaction() as db:
+            row = db.execute("SELECT id, expires FROM keys WHERE hash=?", (digest(token),)).fetchone()
+        return bool(row and row["id"] == "legacy" and row["expires"] and row["expires"] <= time.time())
+
     def authenticate(self, token: str) -> Principal:
         if not token or len(token) > 256:
             raise AccessError("Invalid or missing access token", 401)

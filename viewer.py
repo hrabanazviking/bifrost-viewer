@@ -2749,16 +2749,23 @@ def google_disconnect(payload: dict = Body(...), _=Depends(require_token)):
 def google_files(connection_id: str, name_contains: str = None,
                  mime_type: str = None, modified_after: str = None,
                  parent: str = None, page_size: int = 100,
+                 page_token: str = None, single_page: bool = False,
                  _=Depends(require_token)):
     lib = _google_lib()
     q = lib.build_q(name_contains=name_contains, mime_type=mime_type,
                     modified_after=modified_after, parent=parent)
     try:
+        if single_page or page_token:
+            page = _google_bridge().list_files_page(
+                connection_id, q=q, page_token=page_token,
+                page_size=int(page_size))
+            return orj({"files": page["files"], "count": len(page["files"]),
+                        "nextPageToken": page["nextPageToken"]})
         files = _google_bridge().list_files(connection_id, q=q,
                                             page_size=int(page_size))
     except lib.GoogleError as exc:
         raise _google_http(exc) from None
-    return orj({"files": files, "count": len(files)})
+    return orj({"files": files, "count": len(files), "nextPageToken": None})
 
 
 @app.post("/api/google/import")

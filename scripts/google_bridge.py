@@ -722,6 +722,27 @@ class GoogleBridge:
         raise GoogleError("pagination_overflow",
                           f"files.list did not terminate within {MAX_PAGES} pages")
 
+    def list_files_page(self, connection_id: str, *, q: str | None = None,
+                        page_token: str | None = None,
+                        page_size: int = 100) -> dict[str, Any]:
+        """One page of a Drive browse: files + nextPageToken, one API call.
+
+        list_files() accumulates the whole Drive before answering, which
+        takes minutes on a real (tens-of-thousands of files) Drive; this
+        is the single-page road a browsing caller actually wants.
+        """
+        headers = self._auth_headers(connection_id)
+        params: dict[str, Any] = {"pageSize": int(page_size),
+                                  "fields": LIST_FIELDS}
+        if q:
+            params["q"] = q
+        if page_token:
+            params["pageToken"] = page_token
+        _, payload = self.transport.get_json(
+            f"{api_base()}/drive/v3/files", params=params, headers=headers)
+        return {"files": payload.get("files") or [],
+                "nextPageToken": payload.get("nextPageToken")}
+
     def get_start_page_token(self, connection_id: str) -> str:
         _, payload = self.transport.get_json(
             f"{api_base()}/drive/v3/changes/startPageToken",

@@ -1771,6 +1771,461 @@ def quiet_set(payload: dict = Body(...), _=Depends(require_token)):
     return orj(state)
 
 
+# --- Source Watchtower UI (roadmap S-011, Phase 5; sections 8.5 + 19 S-011) ---
+# Surface over scripts/watchtower.py (S-010): current/last/next scan truthfully
+# from scan_runs + stored next_scan_at (never fabricated), retry causes from
+# the latest failed scans, pending graph stages from pending_processing(),
+# and live per-source logs with credential-looking values redacted.
+
+_watchtower_store_cache: dict = {}
+_watchtower_store_lock = threading.Lock()
+_watchtower_lib_cache: dict = {}
+_watchtower_running: set = set()
+_watchtower_running_lock = threading.Lock()
+
+_WATCHTOWER_KINDS = ("local_folder", "url_list", "blog_collector",
+                     "github_collector")
+_WT_SECRET_PARTS = ("secret", "password", "passwd", "token", "api_key",
+                    "apikey", "api-key", "credential")
+
+
+def _watchtower_lib():
+    # Cached: a single module instance, so WatchtowerError identity is
+    # stable between the store and the endpoint error handlers.
+    if "module" not in _watchtower_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "watchtower", PROJECT / "scripts" / "watchtower.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _watchtower_lib_cache["module"] = module
+    return _watchtower_lib_cache["module"]
+
+
+def _watchtower_store():
+    lib = _watchtower_lib()
+    path = str(lib.resolve_watchtower_db_path())
+    with _watchtower_store_lock:
+        cached = _watchtower_store_cache.get("store")
+        if cached is not None and _watchtower_store_cache.get("path") == path:
+            return cached
+        if cached is not None:
+            cached.close()
+        store = lib.WatchtowerStore(path)
+        _watchtower_store_cache.update({"store": store, "path": path})
+        return store
+
+
+def _watchtower_adapter(source: dict):
+    """Adapter factory: build a ScanEngine adapter from kind+config.
+
+    Delegates to the S-010 module's own build_adapter (local_folder:
+    root/recursive/excludes; url_list: real urllib fetcher with the
+    adapter's conditional-header contract; blog/github collectors:
+    state_path/report_path). Unknown kind -> truthful 400.
+    """
+    lib = _watchtower_lib()
+    try:
+        return lib.build_adapter(source)
+    except lib.WatchtowerError as exc:
+        raise HTTPException(400, detail=f"{exc.code}: {exc.message}") from None
+
+
+def _watchtower_or_404(source_id: str):
+    lib = _watchtower_lib()
+    try:
+        return _watchtower_store().get_source(source_id)
+    except lib.WatchtowerError as exc:
+        raise HTTPException(404, detail=f"{exc.code}: {exc.message}") from None
+
+
+def _watchtower_http(exc) -> HTTPException:
+    status = 404 if exc.code in ("source_not_found", "item_not_found") else 400
+    return HTTPException(status, detail=f"{exc.code}: {exc.message}")
+
+
+def _wt_redact_config(node):
+    if isinstance(node, dict):
+        out = {}
+        for key, value in node.items():
+            lowered = str(key).lower()
+            if any(part in lowered for part in _WT_SECRET_PARTS):
+                out[key] = "[redacted]"
+            else:
+                out[key] = _wt_redact_config(value)
+        return out
+    if isinstance(node, list):
+        return [_wt_redact_config(v) for v in node]
+    return node
+
+
+def _wt_redact_text(text, source=None):
+    if text is None:
+        return None
+    out = str(text)
+    config = (source or {}).get("config") or {}
+    stack = [config]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                lowered = str(key).lower()
+                if (any(p in lowered for p in _WT_SECRET_PARTS)
+                        and isinstance(value, str) and len(value) >= 4):
+                    out = out.replace(value, "[redacted]")
+                stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+    import re as _re
+    out = _re.sub(r"(?i)(secret|password|passwd|token|api[_-]?key)\s*[:=]\s*\S+",
+                  r"\1=[redacted]", out)
+    return out
+
+
+def _wt_scan_view(scan):
+    if scan is None:
+        return None
+    counts = {k: int((scan.get("counts") or {}).get(k, 0))
+              for k in ("new", "updated", "unchanged", "duplicate", "failed")}
+    failed = counts["failed"]
+    succeeded = sum(v for k, v in counts.items() if k != "failed")
+    return {"scan_id": scan["id"], "source_id": scan["source_id"],
+            "trigger": scan["trigger"], "started_at": scan["started_at"],
+            "finished_at": scan["finished_at"], "status": scan["status"],
+            "error": scan.get("error"), "counts": counts,
+            "attempted": succeeded + failed, "succeeded": succeeded,
+            "failed": failed}
+
+
+def _wt_last_scan(store, source_id: str):
+    scans = store.list_scans(source_id)
+    return _wt_scan_view(scans[-1]) if scans else None
+
+
+def _wt_source_view(store, source: dict):
+    with _watchtower_running_lock:
+        running = source["id"] in _watchtower_running
+    return {"id": source["id"], "kind": source["kind"],
+            "label": source.get("label", ""),
+            "canonical_url": source.get("canonical_url"),
+            "credentials_ref": source.get("credentials_ref"),
+            "config": _wt_redact_config(source.get("config") or {}),
+            "enabled": bool(source["enabled"]), "paused": bool(source["paused"]),
+            "schedule_interval_s": source.get("schedule_interval_s"),
+            "last_checked_at": source.get("last_checked_at"),
+            "last_succeeded_at": source.get("last_succeeded_at"),
+            "last_error": _wt_redact_text(source.get("last_error"), source),
+            "next_scan_at": (None if source["paused"]
+                             else source.get("next_scan_at")),
+            "running": running, "scanning": running,
+            "last_scan": _wt_last_scan(store, source["id"]),
+            "pending_processing": store.pending_processing(source["id"])}
+
+
+def _wt_retry_list(store):
+    retry = []
+    for source in store.list_sources():
+        scans = store.list_scans(source["id"])
+        if not scans:
+            continue
+        latest = scans[-1]
+        view = _wt_scan_view(latest)
+        if view["failed"] > 0 or latest["status"] in ("failed", "partial"):
+            cause = (latest.get("error")
+                     or _wt_redact_text(source.get("last_error"), source)
+                     or f"scan {latest['status']}: {view['failed']} item(s) failed")
+            retry.append({"source_id": source["id"], "scan_id": latest["id"],
+                          "status": latest["status"],
+                          "error": _wt_redact_text(cause, source),
+                          "cause": _wt_redact_text(cause, source),
+                          "counts": view["counts"],
+                          "failed": view["failed"]})
+    return retry
+
+
+def _wt_quiet_state():
+    try:
+        return _job_store().get_quiet()
+    except Exception:  # noqa: BLE001 - quiet read must not break the overview
+        return {"enabled": False, "active": False}
+
+
+def _wt_require_not_quiet():
+    quiet = _wt_quiet_state()
+    if quiet.get("active", quiet.get("enabled")):
+        raise HTTPException(400, detail="quiet_mode: quiet mode is active; "
+                                        "scans are ingest work and are refused")
+
+
+def _wt_start_scan(source_id: str, trigger: str = "manual"):
+    """Start a background scan; False when one is already running."""
+    with _watchtower_running_lock:
+        if source_id in _watchtower_running:
+            return False
+        _watchtower_running.add(source_id)
+
+    def _work():
+        try:
+            lib = _watchtower_lib()
+            # Fresh store on the same DB: the cached store's sqlite
+            # connection belongs to the request thread.
+            store = lib.WatchtowerStore(_watchtower_store().db_path)
+            try:
+                source = store.get_source(source_id)
+                _watchtower_adapter(source)  # validate kind truthfully
+                lib.ScanEngine(store).scan(source_id, trigger=trigger)
+            finally:
+                store.close()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("watchtower scan %s failed: %s", source_id, exc)
+        finally:
+            with _watchtower_running_lock:
+                _watchtower_running.discard(source_id)
+
+    threading.Thread(target=_work, daemon=True,
+                     name=f"bifrost-watchtower-{source_id}").start()
+    return True
+
+
+def _wt_scan_precheck(source_id: str):
+    lib = _watchtower_lib()
+    source = _watchtower_or_404(source_id)
+    if not source["enabled"]:
+        raise HTTPException(400, detail=f"source_disabled: source {source_id!r} is disabled")
+    if source["paused"]:
+        raise HTTPException(400, detail=f"source_paused: source {source_id!r} is paused")
+    _watchtower_adapter(source)
+    return source
+
+
+@app.get("/api/watchtower")
+@safely("watchtower_overview")
+def watchtower_overview(_=Depends(require_token)):
+    store = _watchtower_store()
+    sources = [_wt_source_view(store, s) for s in store.list_sources()]
+    pending = store.pending_processing()
+    quiet = _wt_quiet_state()
+    totals = {"source_count": len(sources), "sources": len(sources),
+              "pending_processing": pending, "pending": pending,
+              "checked_only": pending["checked_only"],
+              "imported_pending_graph": pending["imported_pending_graph"],
+              "graph_complete": pending["graph_complete"],
+              "items": pending["total"]}
+    return orj({"sources": sources, "totals": totals,
+                "pending_processing": pending, "pending": pending,
+                "retry": _wt_retry_list(store), "quiet": quiet})
+
+
+@app.get("/api/watchtower/sources/{source_id}")
+@safely("watchtower_source_detail")
+def watchtower_source_detail(source_id: str, _=Depends(require_token)):
+    store = _watchtower_store()
+    source = _watchtower_or_404(source_id)
+    view = _wt_source_view(store, source)
+    scans = [_wt_scan_view(s) for s in store.list_scans(source_id)]
+    return orj({"source": view, **view, "scans": scans,
+                "scan_history": scans,
+                "pending_processing": view["pending_processing"],
+                "pending": view["pending_processing"]})
+
+
+@app.get("/api/watchtower/sources/{source_id}/changes")
+@safely("watchtower_changes")
+def watchtower_changes(source_id: str, scan_id: int = None,
+                       _=Depends(require_token)):
+    store = _watchtower_store()
+    _watchtower_or_404(source_id)
+    scans = store.list_scans(source_id)
+    if scan_id is None:
+        if not scans:
+            return orj({"source_id": source_id, "scan_id": None, "changes": []})
+        scan_id = scans[-1]["id"]
+    changes = []
+    for item in store.list_items(source_id):
+        versions = store.list_versions(item["id"])
+        for idx, ver in enumerate(versions):
+            if ver.get("scan_id") != scan_id:
+                continue
+            old_hash = versions[idx - 1]["content_hash"] if idx > 0 else None
+            new_hash = ver.get("content_hash")
+            changes.append({
+                "external_id": item["external_id"], "item_id": item["id"],
+                "version": ver["version"], "scan_id": scan_id,
+                "old_hash": old_hash, "new_hash": new_hash,
+                "old_hash_prefix": (old_hash or "")[:12] or None,
+                "new_hash_prefix": (new_hash or "")[:12] or None,
+                "diff_summary": ver.get("diff_summary")})
+    return orj({"source_id": source_id, "scan_id": scan_id, "changes": changes})
+
+
+@app.get("/api/watchtower/sources/{source_id}/log")
+@safely("watchtower_source_log")
+def watchtower_source_log(source_id: str, limit: int = 20,
+                          _=Depends(require_token)):
+    store = _watchtower_store()
+    source = _watchtower_or_404(source_id)
+    scans = [_wt_scan_view(s) for s in store.list_scans(source_id)][-limit:]
+    for view in scans:
+        view["error"] = _wt_redact_text(view.get("error"), source)
+    return orj({"source_id": source_id,
+                "last_error": _wt_redact_text(source.get("last_error"), source),
+                "credentials_ref": source.get("credentials_ref"),
+                "config": _wt_redact_config(source.get("config") or {}),
+                "scans": scans, "scan_runs": scans})
+
+
+@app.post("/api/watchtower/sources")
+@safely("watchtower_register")
+def watchtower_register(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _watchtower_lib()
+    source_id = (payload or {}).get("id") or (payload or {}).get("source_id")
+    kind = (payload or {}).get("kind")
+    if not source_id or not kind:
+        raise HTTPException(400, detail="missing_source: register needs id and kind")
+    if kind not in _WATCHTOWER_KINDS:
+        raise HTTPException(400, detail=f"unknown_source_kind: no adapter factory for kind {kind!r}")
+    interval = (payload.get("schedule_interval_s")
+                if payload.get("schedule_interval_s") is not None
+                else payload.get("interval_s"))
+    try:
+        source = _watchtower_store().register_source(
+            source_id, kind, label=payload.get("label", ""),
+            canonical_url=payload.get("canonical_url"),
+            config=payload.get("config") or {},
+            credentials_ref=payload.get("credentials_ref"),
+            enabled=bool(payload.get("enabled", True)),
+            schedule_interval_s=interval)
+    except lib.WatchtowerError as exc:
+        raise _watchtower_http(exc) from None
+    store = _watchtower_store()
+    return orj({"source": _wt_source_view(store, source),
+                **_wt_source_view(store, source)})
+
+
+@app.post("/api/watchtower/sources/{source_id}/scan")
+@safely("watchtower_scan_one")
+def watchtower_scan_one(source_id: str, _=Depends(require_token)):
+    _wt_require_not_quiet()
+    _wt_scan_precheck(source_id)
+    if not _wt_start_scan(source_id):
+        return orj({"started": False, "source_id": source_id,
+                    "reason": "a scan of this source is already running"})
+    return orj({"started": True, "source_id": source_id})
+
+
+@app.post("/api/watchtower/scan-all")
+@safely("watchtower_scan_all")
+def watchtower_scan_all(_=Depends(require_token)):
+    _wt_require_not_quiet()
+    store = _watchtower_store()
+    started, skipped = [], []
+    for source in store.list_sources():
+        if not source["enabled"] or source["paused"]:
+            skipped.append(source["id"])
+            continue
+        try:
+            _watchtower_adapter(source)
+        except HTTPException:
+            skipped.append(source["id"])
+            continue
+        if _wt_start_scan(source["id"], trigger="scan_all"):
+            started.append(source["id"])
+        else:
+            skipped.append(source["id"])
+    return orj({"started": started, "skipped": skipped})
+
+
+@app.post("/api/watchtower/retry")
+@safely("watchtower_retry")
+def watchtower_retry(payload: dict = Body(default={}), _=Depends(require_token)):
+    _wt_require_not_quiet()
+    store = _watchtower_store()
+    started = []
+    for entry in _wt_retry_list(store):
+        source_id = entry["source_id"]
+        source = store.find_source(source_id)
+        if source is None or not source["enabled"] or source["paused"]:
+            continue
+        if _wt_start_scan(source_id, trigger="retry"):
+            started.append(source_id)
+    return orj({"started": started, "source_ids": started})
+
+
+@app.post("/api/watchtower/sources/{source_id}/pause")
+@safely("watchtower_pause")
+def watchtower_pause(source_id: str, _=Depends(require_token)):
+    lib = _watchtower_lib()
+    store = _watchtower_store()
+    try:
+        source = store.pause_source(source_id)
+    except lib.WatchtowerError as exc:
+        raise _watchtower_http(exc) from None
+    return orj({"source": _wt_source_view(store, source),
+                **_wt_source_view(store, source)})
+
+
+@app.post("/api/watchtower/sources/{source_id}/resume")
+@safely("watchtower_resume")
+def watchtower_resume(source_id: str, _=Depends(require_token)):
+    lib = _watchtower_lib()
+    store = _watchtower_store()
+    try:
+        source = store.resume_source(source_id)
+    except lib.WatchtowerError as exc:
+        raise _watchtower_http(exc) from None
+    return orj({"source": _wt_source_view(store, source),
+                **_wt_source_view(store, source)})
+
+
+def _wt_set_enabled(source_id: str, enabled: bool):
+    store = _watchtower_store()
+    source = _watchtower_or_404(source_id)
+    updated = store.register_source(
+        source_id, source["kind"], label=source.get("label", ""),
+        canonical_url=source.get("canonical_url"),
+        config=source.get("config") or {},
+        credentials_ref=source.get("credentials_ref"), enabled=enabled,
+        schedule_interval_s=source.get("schedule_interval_s"))
+    return orj({"source": _wt_source_view(store, updated),
+                **_wt_source_view(store, updated)})
+
+
+@app.post("/api/watchtower/sources/{source_id}/disable")
+@safely("watchtower_disable")
+def watchtower_disable(source_id: str, _=Depends(require_token)):
+    return _wt_set_enabled(source_id, False)
+
+
+@app.post("/api/watchtower/sources/{source_id}/enable")
+@safely("watchtower_enable")
+def watchtower_enable(source_id: str, _=Depends(require_token)):
+    return _wt_set_enabled(source_id, True)
+
+
+@app.post("/api/watchtower/sources/{source_id}/schedule")
+@safely("watchtower_schedule")
+def watchtower_schedule(source_id: str, payload: dict = Body(default={}),
+                        _=Depends(require_token)):
+    lib = _watchtower_lib()
+    store = _watchtower_store()
+    interval = (payload or {}).get("interval_s")
+    if interval is None:
+        interval = (payload or {}).get("schedule_interval_s")
+    try:
+        source = store.set_schedule(source_id,
+                                    float(interval) if interval is not None else None)
+    except lib.WatchtowerError as exc:
+        raise _watchtower_http(exc) from None
+    return orj({"source": _wt_source_view(store, source),
+                **_wt_source_view(store, source)})
+
+
+@app.get("/watchtower")
+def watchtower_page():
+    return FileResponse(PROJECT / "static" / "watchtower.html")
+
+
+
 @app.get("/jobs")
 def jobs_page():
     return FileResponse(PROJECT / "static" / "jobs.html")

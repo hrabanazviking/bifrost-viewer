@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bifröst — Source Watchtower</title>
+<link rel="stylesheet" href="/static/security.css">
+</head>
+<body>
+<main>
+<h1>Source Watchtower</h1>
+<p id="status" role="status">Loading…</p>
+<p>Source Watchtower (roadmap S-011, §8.5): current / last / next scan per
+source, attempted / succeeded / failed, new / updated / unchanged /
+duplicate, pending parse (checked-only), pending embed / graph
+(imported, pending graph) and graph-complete (Skein) stages, plus retry
+causes. Times are shown exactly as recorded — never invented.</p>
+<p><button id="refresh" type="button">Refresh</button>
+<button id="run-all" type="button">Run All</button>
+<button id="retry" type="button">Retry Failed</button></p>
+<p id="totals"></p>
+<p id="quiet-state"></p>
+<section id="retry-list" aria-label="Retry causes"></section>
+<section id="sources"></section>
+<pre id="detail"></pre>
+</main>
+<script src="/static/watchtower.js"></script>
+</body>
+</html>

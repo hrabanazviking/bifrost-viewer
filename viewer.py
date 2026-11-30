@@ -128,7 +128,7 @@ import sys
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -346,11 +346,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Bifröst", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
-def orj(payload: Any, status_code: int = 200) -> Response:
+def orj(payload: Any, status_code: int = 200, headers: dict | None = None) -> Response:
     """orjson-serialized Response. Faster than FastAPI's default JSONResponse,
     and handles numpy types out of the box (option NUMPY_SERIALIZE_NUMPY)."""
     body = orjson.dumps(payload, option=orjson.OPT_SERIALIZE_NUMPY)
-    return Response(content=body, status_code=status_code, media_type="application/json")
+    return Response(content=body, status_code=status_code, media_type="application/json",
+                    headers=headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -899,6 +900,75 @@ def ollama_embed(texts: list[str]) -> list[list[float]]:
     return vectors.tolist()
 
 
+# ─── H7: query-embedding cache ──────────────────────────────────────────────
+# Bounded in-memory LRU for QUERY embeddings only (corpus embeddings are
+# never cached here). Key: (embedding model name, exact query text).
+# Invalidation is exact by construction: Ollama embeddings are
+# deterministic per model, so a cached vector can only be wrong if the
+# model changes — and the model name is part of the key, so a model
+# change simply misses. Query embeddings do not depend on corpus state,
+# so there is no corpus coupling and no TTL.
+QUERY_EMBED_CACHE_MAXSIZE = max(1, int(os.environ.get("VIEWER_QUERY_EMBED_CACHE_SIZE", "512")))
+
+
+class QueryEmbeddingCache:
+    """Thread-safe bounded LRU cache for query embedding vectors.
+
+    The embed call itself runs OUTSIDE the lock (it is a network call);
+    concurrent misses for the same key may both embed, last store wins —
+    harmless because the value is deterministic per (model, text).
+    Nothing is stored when the embed call raises."""
+
+    def __init__(self, maxsize: int = 512):
+        self.maxsize = max(1, int(maxsize))
+        self._store: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get_or_embed(self, text: str, model: str, embed_fn) -> tuple[list[float], bool]:
+        """Return (vector, cache_hit). embed_fn takes [text] -> [vector].
+        On a miss the embed error propagates and nothing is cached."""
+        key = (model, text)
+        with self._lock:
+            vec = self._store.get(key)
+            if vec is not None:
+                self._store.move_to_end(key)
+                self.hits += 1
+                return list(vec), True
+            self.misses += 1
+        vec = embed_fn([text])[0]  # outside lock; raises -> nothing cached
+        with self._lock:
+            self._store[key] = list(vec)
+            self._store.move_to_end(key)
+            while len(self._store) > self.maxsize:
+                self._store.popitem(last=False)
+        return list(vec), False
+
+    def stats(self) -> dict:
+        with self._lock:
+            total = self.hits + self.misses
+            return {"hits": self.hits, "misses": self.misses,
+                    "hit_rate": (self.hits / total) if total else 0.0,
+                    "size": len(self._store), "maxsize": self.maxsize}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self.hits = 0
+            self.misses = 0
+
+
+_query_embed_cache = QueryEmbeddingCache(QUERY_EMBED_CACHE_MAXSIZE)
+
+
+def cached_query_embedding(text: str, embed_fn=None, model: str | None = None) -> tuple[list[float], bool]:
+    """Query embedding through the H7 cache. embed_fn defaults to the
+    module-global ollama_embed resolved at call time (so tests/tools that
+    monkeypatch viewer.ollama_embed keep working)."""
+    return _query_embed_cache.get_or_embed(text, model or EMBED_MODEL, embed_fn or ollama_embed)
+
+
 def ollama_chat(prompt: str, *, system: str | None = None, max_tokens: int = 256) -> str:
     """Legacy public name; selected chat provider is independent of embeddings."""
     return get_chat_router().chat(prompt, system=system, max_tokens=max_tokens)
@@ -940,6 +1010,7 @@ def health(_=Depends(require_token)):
         "db": db_ok, "ollama": ollama_ok,
         "inference": chat_health(),
         "chunk_graph_cached": cache_exists,
+        "embed_cache": _query_embed_cache.stats(),
         "fingerprint": fp,
         "build_state": build_st,
     })
@@ -1291,13 +1362,15 @@ def search(q: str, k: int = 12, hyde: int = 0, _=Depends(require_token)):
         except Exception as exc:
             log.warning("HyDE unavailable; using raw query: %s", exc)
     try:
-        embedding = ollama_embed([hyde_doc or q])[0]
+        embedding, embed_cache_hit = cached_query_embedding(hyde_doc or q)
     except Exception as exc:
         log.warning("semantic search unavailable; using keyword matches: %s", exc)
         return orj({"query": q, "hyde_used": False, "hyde_doc": None,
-                    "hits": _keyword_hits(q, k), "search_mode": "keyword", "degraded": True})
+                    "hits": _keyword_hits(q, k), "search_mode": "keyword", "degraded": True},
+                   headers={"X-Embed-Cache": "miss"})
     return orj({"query": q, "hyde_used": bool(hyde_doc), "hyde_doc": hyde_doc,
-                "hits": _hybrid_hits(q, embedding, k), "search_mode": "hybrid", "degraded": False})
+                "hits": _hybrid_hits(q, embedding, k), "search_mode": "hybrid", "degraded": False},
+               headers={"X-Embed-Cache": "hit" if embed_cache_hit else "miss"})
 
 
 @app.get("/api/path")

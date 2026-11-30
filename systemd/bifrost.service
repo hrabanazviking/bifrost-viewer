@@ -2,7 +2,8 @@
 Description=Bifröst — 3D knowledge-graph viewer for the local pgvector DB
 Documentation=https://github.com/hrabanazviking/bifrost-viewer
 After=network.target
-StartLimitIntervalSec=0
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple

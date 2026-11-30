@@ -260,6 +260,29 @@ logging.basicConfig(
 )
 log = logging.getLogger("bifrost")
 
+
+def warn_if_env_token_legacy_expired(store=None, token=None) -> bool:
+    """H9: fail LOUDLY (log only) when the VIEWER_TOKEN env value is the
+    security store's legacy key past its grace period. Tooling that trusts
+    that env token otherwise fails silently with 401s; live auth uses the
+    security store's launcher_token. No auth behaviour changes here, and
+    no token value is ever logged. Returns True iff the warning fired."""
+    token = TOKEN if token is None else token
+    if not token:
+        return False
+    try:
+        store = get_security() if store is None else store
+        expired = store.is_expired_legacy_token(token)
+    except Exception as e:  # classification must never break startup
+        log.warning("could not classify env VIEWER_TOKEN against the security store: %s", e)
+        return False
+    if expired:
+        log.warning(
+            "VIEWER_TOKEN in env is a legacy key past its grace period; "
+            "live auth uses the security store launcher_token — "
+            "tooling must not rely on the env token")
+    return expired
+
 # ─── DB pool (opened lazily so import does not require the DB) ──────────────
 
 _pool: Optional[ConnectionPool] = None
@@ -314,6 +337,7 @@ async def lifespan(app: FastAPI):
     """FastAPI lifespan context manager — docs/bugs/0016 replaces the
     deprecated @app.on_event("startup") / ("shutdown") decorators."""
     log.info("Bifröst starting · host=%s port=%s", BIND_HOST, PORT)
+    warn_if_env_token_legacy_expired()
     try:
         get_pool()
     except Exception as e:

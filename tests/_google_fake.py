@@ -55,7 +55,25 @@ def build_state():
     files["shortcut-loop"] = shortcut
     return {"files": files, "contents": contents, "list_requests": 0,
             "downloads": 0, "exports": 0, "refresh_grants": 0, "revokes": 0,
-            "token_requests": []}
+            "token_requests": [], "writes": [], "changes": [], "changes_expired": False, "fail_files": set(), "created_seq": 0}
+
+
+def _bump_rev(meta):
+    rev = meta.get("headRevisionId") or ("rev-" + meta["id"] + "-0")
+    head, _sep, tail = rev.rpartition("-")
+    n = int(tail) + 1 if tail.isdigit() else 1
+    meta["headRevisionId"] = (head + "-" + str(n)) if head else ("rev-" + str(n))
+    return meta["headRevisionId"]
+
+
+def record_remote_edit(state, fid, content):
+    """Simulate a remote-side edit: new content, bumped revision, change entry."""
+    meta = state["files"][fid]
+    state["contents"][fid] = content
+    meta["size"] = str(len(content))
+    _bump_rev(meta)
+    state["changes"].append({"fileId": fid, "removed": False, "file": dict(meta)})
+    return meta
 
 
 def _matches(meta, q):
@@ -98,6 +116,8 @@ def make_handler(state):
             return auth in (f"Bearer {ACCESS_1}", f"Bearer {ACCESS_2}")
 
         def do_POST(self):
+            if urllib.parse.urlparse(self.path).path == "/upload/drive/v3/files":
+                return self._do_upload_create()
             length = int(self.headers.get("Content-Length") or 0)
             form = urllib.parse.parse_qs(self.rfile.read(length).decode())
             form = {k: v[0] for k, v in form.items()}
@@ -125,6 +145,78 @@ def make_handler(state):
                 return self._send(200, {})
             return self._send(404, {"error": {"message": "not found"}})
 
+        def _parse_multipart(self):
+            ctype = self.headers.get("Content-Type") or ""
+            boundary = (ctype.split("boundary=", 1)[1].strip().encode()
+                        if "boundary=" in ctype else b"")
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            crlf = bytes([13, 10])
+            meta = {}
+            media = b""
+            for part in raw.split(b"--" + boundary):
+                if crlf + crlf not in part:
+                    continue
+                head, body = part.split(crlf + crlf, 1)
+                if body.endswith(crlf):
+                    body = body[:-2]
+                if b"application/json" in head:
+                    meta = json.loads(body.decode("utf-8")) if body.strip() else {}
+                else:
+                    media = body
+            return meta, media
+
+        def _do_upload_create(self):
+            if not self._authed():
+                return self._send(401, {"error": {"message": "unauthenticated"}})
+            meta_in, media = self._parse_multipart()
+            state["created_seq"] += 1
+            fid = f"created-{state['created_seq']}"
+            mime = meta_in.get("mimeType") or "application/octet-stream"
+            meta = _meta(fid, meta_in.get("name") or fid, mime,
+                         meta_in.get("parents") or ["root"], len(media))
+            state["files"][fid] = meta
+            state["contents"][fid] = media
+            state["writes"].append({"op": "create", "file_id": fid,
+                                     "name": meta["name"],
+                                     "parents": list(meta["parents"]),
+                                     "required_revision_id": None,
+                                     "result": "ok"})
+            state["changes"].append({"fileId": fid, "removed": False,
+                                     "file": dict(meta)})
+            return self._send(200, meta)
+
+        def do_PATCH(self):
+            parsed = urllib.parse.urlparse(self.path)
+            params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            m = re.fullmatch(r"/upload/drive/v3/files/([^/]+)", parsed.path)
+            if not m:
+                return self._send(404, {"error": {"message": "not found"}})
+            if not self._authed():
+                return self._send(401, {"error": {"message": "unauthenticated"}})
+            fid = m.group(1)
+            meta = state["files"].get(fid)
+            if meta is None:
+                return self._send(404, {"error": {"message": "not found"}})
+            _meta_in, media = self._parse_multipart()
+            required = params.get("requiredRevisionId")
+            if required and required != meta["headRevisionId"]:
+                state["writes"].append({"op": "update", "file_id": fid,
+                                         "required_revision_id": required,
+                                         "result": "refused"})
+                return self._send(409, {"error": {
+                    "message": "revision mismatch",
+                    "errors": [{"reason": "revisionMismatch"}]}})
+            state["contents"][fid] = media
+            meta["size"] = str(len(media))
+            _bump_rev(meta)
+            state["writes"].append({"op": "update", "file_id": fid,
+                                     "required_revision_id": required,
+                                     "result": "ok"})
+            state["changes"].append({"fileId": fid, "removed": False,
+                                     "file": dict(meta)})
+            return self._send(200, meta)
+
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
             params = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
@@ -133,6 +225,22 @@ def make_handler(state):
                 if not self._authed():
                     return self._send(401, {"error": {"message": "unauthenticated"}})
                 return self._send(200, {"startPageToken": "token-123"})
+            if path == "/drive/v3/changes":
+                if not self._authed():
+                    return self._send(401, {"error": {"message": "unauthenticated"}})
+                if state["changes_expired"]:
+                    return self._send(410, {"error": {"message": "page token expired"}})
+                token = params.get("pageToken") or "token-123"
+                idx = 0 if token == "token-123" else int(token.split("-", 1)[1])
+                size = int(params.get("pageSize") or 100)
+                all_changes = state["changes"]
+                page = all_changes[idx:idx + size]
+                body = {"changes": page}
+                if idx + size < len(all_changes):
+                    body["nextPageToken"] = f"chg-{idx + size}"
+                else:
+                    body["newStartPageToken"] = f"chg-{len(all_changes)}"
+                return self._send(200, body)
             if path == "/drive/v3/files":
                 if not self._authed():
                     return self._send(401, {"error": {"message": "unauthenticated"}})
@@ -170,6 +278,8 @@ def make_handler(state):
                 if meta is None:
                     return self._send(404, {"error": {"message": "not found"}})
                 if params.get("alt") == "media":
+                    if m.group(1) in state["fail_files"]:
+                        return self._send(500, {"error": {"message": "injected failure"}})
                     state["downloads"] += 1
                     return self._send(200, state["contents"].get(m.group(1), b""),
                                       "application/octet-stream")

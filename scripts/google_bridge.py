@@ -237,6 +237,42 @@ class UrllibTransport:
         status, raw, _ = self._open(req)
         return status, json.loads(raw.decode("utf-8")) if raw else {}
 
+    def _multipart(self, method: str, url: str, metadata: dict,
+                   media: bytes, media_mime: str,
+                   headers: dict | None = None, params: dict | None = None):
+        """multipart/related upload: JSON metadata part + media part."""
+        boundary = "bifrost-" + uuid.uuid4().hex
+        meta_raw = json.dumps(metadata or {}).encode("utf-8")
+        crlf = chr(13) + chr(10)
+        bnd = ("--" + boundary + crlf).encode("utf-8")
+        body = b"".join([
+            bnd,
+            ("Content-Type: application/json; charset=UTF-8" + crlf + crlf).encode("utf-8"),
+            meta_raw, crlf.encode("utf-8"),
+            bnd,
+            ("Content-Type: " + media_mime + crlf + crlf).encode("utf-8"),
+            bytes(media), crlf.encode("utf-8"),
+            ("--" + boundary + "--" + crlf).encode("utf-8"),
+        ])
+        hdrs = {"Content-Type": f"multipart/related; boundary={boundary}"}
+        hdrs.update(headers or {})
+        req = urllib.request.Request(self._url(url, params), data=body,
+                                     method=method, headers=hdrs)
+        status, raw, _ = self._open(req)
+        return status, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def post_multipart(self, url: str, metadata: dict, media: bytes,
+                       media_mime: str, headers: dict | None = None,
+                       params: dict | None = None):
+        return self._multipart("POST", url, metadata, media, media_mime,
+                               headers=headers, params=params)
+
+    def patch_multipart(self, url: str, metadata: dict, media: bytes,
+                        media_mime: str, headers: dict | None = None,
+                        params: dict | None = None):
+        return self._multipart("PATCH", url, metadata, media, media_mime,
+                               headers=headers, params=params)
+
 
 # --- token store (file, mode 0600, outside the repo) --------------------
 
@@ -632,6 +668,26 @@ class GoogleBridge:
         return {"connection_id": connection_id, "label": conn["label"],
                 "status": "disconnected", "revoked": revoked}
 
+    def revoke(self, connection_id: str) -> dict[str, Any]:
+        """Full revocation (S-015): OAuth revoke + local token deleted +
+        connection marked ``revoked`` (distinct from a local disconnect)."""
+        conn = self.store.get_connection(connection_id)
+        record = self.tokens.get(connection_id)
+        revoked = False
+        if record is not None:
+            token = record.get("refresh_token") or record.get("access_token")
+            if token:
+                try:
+                    self.transport.post_form(oauth_base() + "/revoke",
+                                             {"token": token})
+                    revoked = True
+                except GoogleError:
+                    revoked = False  # local revocation still proceeds
+            self.tokens.delete(connection_id)
+        self.store.set_connection_status(connection_id, "revoked")
+        return {"connection_id": connection_id, "label": conn["label"],
+                "status": "revoked", "revoked": revoked}
+
     # --- Drive v3 client ----------------------------------------------------
     def _auth_headers(self, connection_id: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._access_token(connection_id)}"}
@@ -671,6 +727,59 @@ class GoogleBridge:
             f"{api_base()}/drive/v3/changes/startPageToken",
             headers=self._auth_headers(connection_id))
         return str(payload.get("startPageToken") or "")
+
+    def create_file_upload(self, connection_id: str, *, name: str,
+                           parents: list[str] | None, media: bytes,
+                           mime_type: str) -> dict[str, Any]:
+        """Drive files.create with a media upload (multipart/related)."""
+        metadata: dict[str, Any] = {"name": name, "mimeType": mime_type}
+        if parents:
+            metadata["parents"] = list(parents)
+        _, payload = self.transport.post_multipart(
+            f"{api_base()}/upload/drive/v3/files", metadata, media, mime_type,
+            headers=self._auth_headers(connection_id),
+            params={"uploadType": "multipart",
+                    "fields": "id,name,mimeType,size,modifiedTime,"
+                              "headRevisionId,version,parents,trashed"})
+        return payload
+
+    def update_file_upload(self, connection_id: str, file_id: str, *,
+                           media: bytes, mime_type: str,
+                           required_revision_id: str | None = None
+                           ) -> dict[str, Any]:
+        """Drive files.update media upload, revision-guarded.
+
+        When ``required_revision_id`` is given it is sent as the
+        writeControl guard: the server must refuse the write (409)
+        when the remote file has moved past that revision, so a stale
+        writer can never silently clobber a newer remote version.
+        """
+        params: dict[str, Any] = {
+            "uploadType": "multipart",
+            "fields": "id,name,mimeType,size,modifiedTime,"
+                      "headRevisionId,version,parents,trashed"}
+        if required_revision_id:
+            params["requiredRevisionId"] = required_revision_id
+        _, payload = self.transport.patch_multipart(
+            f"{api_base()}/upload/drive/v3/files/"
+            f"{urllib.parse.quote(file_id, safe='')}",
+            {}, media, mime_type,
+            headers=self._auth_headers(connection_id), params=params)
+        return payload
+
+    def list_changes_page(self, connection_id: str, page_token: str, *,
+                          page_size: int = 100) -> dict[str, Any]:
+        """One page of the Drive changes feed (cursor NOT advanced here;
+        the caller commits the cursor only after applying the page)."""
+        _, payload = self.transport.get_json(
+            f"{api_base()}/drive/v3/changes",
+            params={"pageToken": page_token, "pageSize": int(page_size),
+                    "fields": "nextPageToken,newStartPageToken,changes("
+                              "fileId,removed,file(id,name,mimeType,size,"
+                              "modifiedTime,headRevisionId,version,parents,"
+                              "trashed))"},
+            headers=self._auth_headers(connection_id))
+        return payload
 
     def export_file(self, connection_id: str, file_meta: dict[str, Any], *,
                     format_name: str | None = None) -> tuple[bytes, str]:

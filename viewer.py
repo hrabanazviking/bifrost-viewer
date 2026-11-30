@@ -74,6 +74,11 @@ POST /api/google/callback           S-014 OAuth code exchange (token stored mode
 POST /api/google/disconnect         S-014 revoke + drop a Google connection
 GET  /api/google/files              S-014 paginated Drive browse with q filters
 POST /api/google/import             S-014 picker import (selection + dry_run flag; unchanged revisions are no-ops)
+POST /api/google/export             S-015 export a workspace draft revision to Drive (revision-guarded; overwrite never the default)
+POST /api/google/sync               S-015 change-feed sync for a connection (cursor advances only after a page is fully applied)
+GET  /api/google/conflicts          S-015 list sync conflicts with both sides' hashes and revisions
+POST /api/google/conflicts/{id}/resolve  S-015 resolve a conflict (keep_local | keep_remote | keep_both; losing backup kept)
+POST /api/google/revoke             S-015 revoke a Google connection (OAuth revoke + local token deleted + marked revoked)
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -2538,7 +2543,7 @@ def _google_bridge():
 
 
 def _google_http(exc) -> HTTPException:
-    status = 404 if exc.code in ("connection_not_found", "http_404") else 401 if exc.code in ("token_revoked", "token_expired", "not_connected") else 403 if exc.code == "http_403" else 400
+    status = 404 if exc.code in ("connection_not_found", "http_404", "draft_not_found", "revision_not_found", "mapping_not_found", "backup_not_found") else 401 if exc.code in ("token_revoked", "token_expired", "not_connected", "reauth_required", "http_401") else 403 if exc.code == "http_403" else 400
     return HTTPException(status, detail=f"{exc.code}: {exc.message}")
 
 
@@ -2623,6 +2628,121 @@ def google_import(payload: dict = Body(...), _=Depends(require_token)):
     except lib.GoogleError as exc:
         raise _google_http(exc) from None
     return orj(result)
+
+
+# --- Google export/sync conflicts (roadmap S-015, Phase 7; sections 10.2/10.4) ---
+# Export + change-feed sync + conflict review over scripts/google_sync.py.
+# No silent overwrite: updates are revision-guarded and never the default;
+# conflicts surface here for explicit resolution; resolution never deletes
+# the losing side's stored backup.
+
+_google_sync_lib_cache: dict = {}
+_google_sync_cache: dict = {}
+
+
+def _google_sync_lib():
+    if "module" not in _google_sync_lib_cache:
+        import importlib.util
+        import sys
+        sys.modules.setdefault("google_bridge", _google_lib())
+        spec = importlib.util.spec_from_file_location(
+            "google_sync", PROJECT / "scripts" / "google_sync.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _google_sync_lib_cache["module"] = module
+    return _google_sync_lib_cache["module"]
+
+
+def _google_sync():
+    bridge = _google_bridge()
+    key = (id(bridge), str(_workspace_lib().resolve_workspace_db_path()))
+    with _google_bridge_lock:
+        cached = _google_sync_cache.get("sync")
+        if cached is not None and _google_sync_cache.get("key") == key:
+            return cached
+        if cached is not None:
+            cached.store.close()
+        sync = _google_sync_lib().GoogleSync(bridge, workspace=_workspace_store())
+        _google_sync_cache.update({"sync": sync, "key": key})
+        return sync
+
+
+@app.post("/api/google/export")
+@safely("google_export")
+def google_export(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: export needs connection_id")
+    if not payload.get("draft_id"):
+        raise HTTPException(400, detail="missing_draft_id: export needs draft_id")
+    try:
+        out = _google_sync().export_draft(
+            payload["connection_id"], payload["draft_id"],
+            folder_id=payload.get("folder_id"),
+            behavior=payload.get("behavior") or "skip",
+            name=payload.get("name"))
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(out)
+
+
+@app.post("/api/google/sync")
+@safely("google_sync")
+def google_sync_run(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: sync needs connection_id")
+    try:
+        out = _google_sync().sync_changes(
+            payload["connection_id"], page_size=int(payload.get("page_size") or 100))
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(out)
+
+
+@app.get("/api/google/conflicts")
+@safely("google_conflicts")
+def google_conflicts(connection_id: str = None, _=Depends(require_token)):
+    lib = _google_lib()
+    try:
+        conflicts = _google_sync().list_conflicts(connection_id)
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj({"conflicts": conflicts, "count": len(conflicts)})
+
+
+@app.post("/api/google/conflicts/{mapping_id}/resolve")
+@safely("google_conflict_resolve")
+def google_conflict_resolve(mapping_id: str, payload: dict = Body(...),
+                            _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: resolve needs connection_id")
+    if not payload.get("choice"):
+        raise HTTPException(400, detail="missing_choice: resolve needs keep_local, keep_remote or keep_both")
+    try:
+        out = _google_sync().resolve_conflict(
+            payload["connection_id"], mapping_id, payload["choice"])
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(out)
+
+
+@app.post("/api/google/revoke")
+@safely("google_revoke")
+def google_revoke(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _google_lib()
+    payload = payload or {}
+    if not payload.get("connection_id"):
+        raise HTTPException(400, detail="missing_connection_id: revoke needs connection_id")
+    try:
+        out = _google_bridge().revoke(payload["connection_id"])
+    except lib.GoogleError as exc:
+        raise _google_http(exc) from None
+    return orj(out)
 
 
 @app.get("/watchtower")

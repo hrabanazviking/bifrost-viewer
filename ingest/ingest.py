@@ -209,6 +209,11 @@ def _record(source: str, title: str, content_type: str, content_hash: str) -> tu
     return source, title, content_type, content_hash, Jsonb(metadata)
 
 
+def chunk_content_hash(text: str) -> str:
+    """md5 of the chunk text — must match Postgres md5(text) (UTF-8)."""
+    return hashlib.md5(text.encode()).hexdigest()
+
+
 def _persist(record: tuple, texts: list[str], embeddings: list[list[float]]) -> int:
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
@@ -222,8 +227,8 @@ def _persist(record: tuple, texts: list[str], embeddings: list[list[float]]) -> 
             return cur.fetchone()[0]
         doc_id = inserted[0]
         cur.executemany(
-            "INSERT INTO chunks (document_id, chunk_index, text, embedding) VALUES (%s, %s, %s, %s)",
-            [(doc_id, i, text, embedding) for i, (text, embedding) in enumerate(zip(texts, embeddings, strict=True))],
+            "INSERT INTO chunks (document_id, chunk_index, text, embedding, content_hash) VALUES (%s, %s, %s, %s, %s)",
+            [(doc_id, i, text, embedding, chunk_content_hash(text)) for i, (text, embedding) in enumerate(zip(texts, embeddings, strict=True))],
         )
         conn.commit()
     return doc_id

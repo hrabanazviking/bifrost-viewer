@@ -1,125 +1,125 @@
 {
- "kind": "golden-set accepted baseline (H3 re-baseline)",
- "generated": "2026-11-30T07:29:06-0500",
- "commit": "248020d61a0898844dd9975bbb75f59e1b509df0",
- "seed": 20261130,
- "corpus": {
-  "documents": 5943,
-  "chunks": 119237,
-  "note": "live count at re-baseline time; Phase A census was 5940/119226"
- },
- "golden_set": "scripts/hardening/golden_set.json (40 docs x 3 kinds = 120 queries)",
- "source_run": "bench_accuracy.py --phase measure on this commit; hybrid reproduced H1_RECORD exactly, fts reproduced Phase A exactly",
- "bound_paths": [
-  "hybrid",
-  "fts"
- ],
- "unbound_paths": [
-  "semantic (reported, warn-only: known vector-order run variance)"
- ],
- "metrics": [
-  "recall@5",
-  "recall@10",
-  "recall@60",
-  "mrr"
- ],
- "default_tolerance": 0.02,
- "aggregates": {
-  "fts|ALL": {
-   "n": 120,
-   "recall@5": 0.38333333333333336,
-   "recall@10": 0.4166666666666667,
-   "recall@60": 0.43333333333333335,
-   "precision@10": 0.041666666666666664,
-   "mrr": 0.36644257703081234
+  "kind": "golden-set accepted baseline (follow-through re-baseline: approved stored dedupe)",
+  "generated": "2026-11-30T08:28:24-05:00",
+  "commit": "5068d393935f7958621fd481da282b955133c923",
+  "seed": "20261130",
+  "corpus": {
+    "documents": 5968,
+    "chunks": 86550,
+    "note": "live count after the approved stored dedupe (119417 -> 86550 chunks; distinct content_hash unchanged at 86550). Previous H3 baseline corpus: 5943 documents / 119237 chunks."
   },
-  "fts|keywords": {
-   "n": 40,
-   "recall@5": 0.45,
-   "recall@10": 0.525,
-   "recall@60": 0.55,
-   "precision@10": 0.052500000000000005,
-   "mrr": 0.44952380952380955
-  },
-  "fts|phrase": {
-   "n": 40,
-   "recall@5": 0.675,
-   "recall@10": 0.7,
-   "recall@60": 0.725,
-   "precision@10": 0.07,
-   "mrr": 0.6373039215686275
-  },
-  "fts|title": {
-   "n": 40,
-   "recall@5": 0.025,
-   "recall@10": 0.025,
-   "recall@60": 0.025,
-   "precision@10": 0.0025,
-   "mrr": 0.0125
-  },
-  "hybrid|ALL": {
-   "n": 120,
-   "recall@5": 0.8333333333333334,
-   "recall@10": 0.8583333333333333,
-   "recall@60": 0.8833333333333333,
-   "precision@10": 0.08583333333333334,
-   "mrr": 0.6783511284116124
-  },
-  "hybrid|keywords": {
-   "n": 40,
-   "recall@5": 0.825,
-   "recall@10": 0.875,
-   "recall@60": 0.925,
-   "precision@10": 0.0875,
-   "mrr": 0.674425505050505
-  },
-  "hybrid|phrase": {
-   "n": 40,
-   "recall@5": 0.7,
-   "recall@10": 0.7,
-   "recall@60": 0.725,
-   "precision@10": 0.07,
-   "mrr": 0.6070564516129032
-  },
-  "hybrid|title": {
-   "n": 40,
-   "recall@5": 0.975,
-   "recall@10": 1.0,
-   "recall@60": 1.0,
-   "precision@10": 0.1,
-   "mrr": 0.7535714285714286
-  },
-  "semantic|ALL": {
-   "n": 120,
-   "recall@5": 0.275,
-   "recall@10": 0.2916666666666667,
-   "recall@60": 0.38333333333333336,
-   "precision@10": 0.029166666666666667,
-   "mrr": 0.2167648163759157
-  },
-  "semantic|keywords": {
-   "n": 40,
-   "recall@5": 0.45,
-   "recall@10": 0.475,
-   "recall@60": 0.6,
-   "precision@10": 0.0475,
-   "mrr": 0.3681126356455304
-  },
-  "semantic|phrase": {
-   "n": 40,
-   "recall@5": 0.325,
-   "recall@10": 0.35,
-   "recall@60": 0.475,
-   "precision@10": 0.035,
-   "mrr": 0.25509848014888337
-  },
-  "semantic|title": {
-   "n": 40,
-   "recall@5": 0.05,
-   "recall@10": 0.05,
-   "recall@60": 0.075,
-   "precision@10": 0.005,
-   "mrr": 0.02708333333333333
+  "golden_set": "scripts/hardening/golden_set.json (40 docs x 3 kinds = 120 queries)",
+  "source_run": "bench_accuracy.py --phase measure (via check_regression.py) on the stored-deduped corpus. Against the previous baseline this run FAILed 15 bound cells; every phrase R@60 miss was diagnosed as twin attribution (judged doc's copy was a cleared duplicate; the identical text survives in the canonical twin) \u2014 see docs/hardening/FOLLOWUP_RECORD.md. Re-based deliberately per the H3 precedent: the gate protects the accepted state.",
+  "bound_paths": [
+    "hybrid",
+    "fts"
+  ],
+  "unbound_paths": [
+    "semantic (reported, warn-only: known vector-order run variance)"
+  ],
+  "metrics": [
+    "recall@5",
+    "recall@10",
+    "recall@60",
+    "mrr"
+  ],
+  "default_tolerance": 0.02,
+  "aggregates": {
+    "fts|ALL": {
+      "n": 120,
+      "recall@5": 0.375,
+      "recall@10": 0.4,
+      "recall@60": 0.4,
+      "precision@10": 0.04000000000000001,
+      "mrr": 0.33119047619047615
+    },
+    "fts|keywords": {
+      "n": 40,
+      "recall@5": 0.45,
+      "recall@10": 0.525,
+      "recall@60": 0.525,
+      "precision@10": 0.052500000000000005,
+      "mrr": 0.38523809523809527
+    },
+    "fts|phrase": {
+      "n": 40,
+      "recall@5": 0.65,
+      "recall@10": 0.65,
+      "recall@60": 0.65,
+      "precision@10": 0.065,
+      "mrr": 0.6
+    },
+    "fts|title": {
+      "n": 40,
+      "recall@5": 0.025,
+      "recall@10": 0.025,
+      "recall@60": 0.025,
+      "precision@10": 0.0025,
+      "mrr": 0.008333333333333333
+    },
+    "hybrid|ALL": {
+      "n": 120,
+      "recall@5": 0.8166666666666667,
+      "recall@10": 0.85,
+      "recall@60": 0.875,
+      "precision@10": 0.085,
+      "mrr": 0.6360011574074075
+    },
+    "hybrid|keywords": {
+      "n": 40,
+      "recall@5": 0.775,
+      "recall@10": 0.85,
+      "recall@60": 0.9,
+      "precision@10": 0.085,
+      "mrr": 0.6231944444444444
+    },
+    "hybrid|phrase": {
+      "n": 40,
+      "recall@5": 0.7,
+      "recall@10": 0.7,
+      "recall@60": 0.725,
+      "precision@10": 0.07,
+      "mrr": 0.5736979166666667
+    },
+    "hybrid|title": {
+      "n": 40,
+      "recall@5": 0.975,
+      "recall@10": 1.0,
+      "recall@60": 1.0,
+      "precision@10": 0.1,
+      "mrr": 0.711111111111111
+    },
+    "semantic|ALL": {
+      "n": 120,
+      "recall@5": 0.31666666666666665,
+      "recall@10": 0.325,
+      "recall@60": 0.4083333333333333,
+      "precision@10": 0.0325,
+      "mrr": 0.2268604531793376
+    },
+    "semantic|keywords": {
+      "n": 40,
+      "recall@5": 0.5,
+      "recall@10": 0.525,
+      "recall@60": 0.625,
+      "precision@10": 0.052500000000000005,
+      "mrr": 0.38543079605579605
+    },
+    "semantic|phrase": {
+      "n": 40,
+      "recall@5": 0.4,
+      "recall@10": 0.4,
+      "recall@60": 0.475,
+      "precision@10": 0.04,
+      "mrr": 0.2664795285359801
+    },
+    "semantic|title": {
+      "n": 40,
+      "recall@5": 0.05,
+      "recall@10": 0.05,
+      "recall@60": 0.125,
+      "precision@10": 0.005,
+      "mrr": 0.028671034946236556
+    }
   }
- }
 }

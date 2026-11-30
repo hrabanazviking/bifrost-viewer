@@ -888,7 +888,39 @@ async def _maintenance_loop() -> None:
 
 # ─── ollama helpers ─────────────────────────────────────────────────────────
 
+_identity_warned = False
+
+
+def embedding_identity_warning(recorded_model, configured_model):
+    """H6 (query time, warning-level only): a query embedded with a
+    different model than the recorded corpus identity searches the
+    wrong vector space. Returns the warning text or None. Store-time
+    enforcement lives in ingest (hard error); search never blocks."""
+    if recorded_model is None or recorded_model == configured_model:
+        return None
+    return (f"embedding identity mismatch: corpus identity is {recorded_model!r} "
+            f"but viewer query embed model is {configured_model!r}; "
+            f"semantic results are not comparable")
+
+
+def _warn_embedding_identity_once():
+    global _identity_warned
+    if _identity_warned:
+        return
+    _identity_warned = True
+    try:
+        with psycopg.connect(DB_URL) as conn, conn.cursor() as cur:
+            cur.execute("SELECT model FROM embedding_identity ORDER BY id DESC LIMIT 1")
+            row = cur.fetchone()
+        warning = embedding_identity_warning(row[0] if row else None, EMBED_MODEL)
+        if warning:
+            log.warning("%s", warning)
+    except Exception:
+        pass  # warning-level only: never break search on an identity probe
+
+
 def ollama_embed(texts: list[str]) -> list[list[float]]:
+    _warn_embedding_identity_once()
     r = httpx.post(f"{OLLAMA_URL}/api/embed",
                    json={"model": EMBED_MODEL, "input": texts}, timeout=300)
     r.raise_for_status()

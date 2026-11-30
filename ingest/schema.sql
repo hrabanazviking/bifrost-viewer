@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     char_start   INT,
     char_end     INT,
     content_hash TEXT,
+    embedding_model TEXT,
     UNIQUE (document_id, chunk_index)
 );
 
@@ -28,6 +29,14 @@ CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw
     ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_tsv_gin
     ON chunks USING gin (tsv);
+CREATE TABLE IF NOT EXISTS embedding_identity (
+    id          BIGSERIAL PRIMARY KEY,
+    model       TEXT NOT NULL,
+    dims        INT NOT NULL,
+    source      TEXT NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE INDEX IF NOT EXISTS chunks_content_hash_idx
     ON chunks (content_hash);
 CREATE INDEX IF NOT EXISTS chunks_document_idx

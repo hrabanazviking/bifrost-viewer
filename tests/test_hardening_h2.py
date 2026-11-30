@@ -43,7 +43,7 @@ def test_ingest_hash_matches():
     src = (REPO / "ingest" / "ingest.py").read_text()
     assert "hashlib.md5(text.encode()).hexdigest()" in src
     assert "content_hash" in src
-    assert re.search(r"INSERT INTO chunks \(document_id, chunk_index, text, embedding, content_hash\)", src)
+    assert re.search(r"INSERT INTO chunks \(document_id, chunk_index, text, embedding, content_hash", src)
 
 
 # ── load gate ─────────────────────────────────────────────────────────────

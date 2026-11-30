@@ -60,7 +60,36 @@ def evaluate(report: dict, full: bool) -> list:
         failures.append(f"drift={report['drift']} (>0)")
     if full and report.get("coverage_pct", 100.0) < 100.0:
         failures.append(f"coverage={report.get('coverage_pct')}% (<100% in --full mode)")
+    if full and "identity_coverage_pct" in report:
+        if not report.get("identity_recorded"):
+            failures.append("no embedding identity recorded")
+        if report["identity_coverage_pct"] < 100.0:
+            failures.append(f"identity coverage={report['identity_coverage_pct']}% (<100% in --full mode)")
+        if report.get("identity_mismatched_chunks", 0) > 0:
+            failures.append(f"identity mismatched chunks={report['identity_mismatched_chunks']} (>0)")
     return failures
+
+
+def identity_census(stamped_values, identity_row, total: int) -> dict:
+    """Pure H6 census over distinct stamped values + the identity row.
+
+    stamped_values: {model_or_None: count}. identity_row:
+    (model, dims, source) or None."""
+    stamped = sum(c for v, c in stamped_values.items() if v is not None)
+    recorded_model = identity_row[0] if identity_row else None
+    mismatched = sum(c for v, c in stamped_values.items()
+                     if v is not None and recorded_model is not None
+                     and v != recorded_model)
+    return {
+        "identity_recorded": identity_row is not None,
+        "identity_model": recorded_model,
+        "identity_dims": identity_row[1] if identity_row else None,
+        "identity_source": identity_row[2] if identity_row else None,
+        "identity_stamped": stamped,
+        "identity_coverage_pct": coverage_pct(total, stamped),
+        "identity_distinct_values": sorted(v for v in stamped_values if v is not None),
+        "identity_mismatched_chunks": mismatched,
+    }
 
 
 def census_from_hashes(rows) -> dict:
@@ -102,7 +131,27 @@ def full_report(cur) -> dict:
     cur.execute("SELECT count(*), COALESCE(sum(c),0) FROM (SELECT count(*) c FROM chunks WHERE content_hash IS NOT NULL GROUP BY content_hash HAVING count(*)>1) s")
     groups, covered = cur.fetchone()
     documents = one("SELECT count(*) FROM documents")
-    return {"documents": documents, "total_chunks": total, "hashed": hashed,
+    report_identity = {}
+    cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='embedding_identity'")
+    has_table = cur.fetchone()[0] > 0
+    cur.execute("SELECT count(*) FROM information_schema.columns WHERE table_name='chunks' AND column_name='embedding_model'")
+    has_col = cur.fetchone()[0] > 0
+    if has_table and has_col:
+        cur.execute("SELECT model, dims, source FROM embedding_identity ORDER BY id DESC LIMIT 1")
+        identity_row = cur.fetchone()
+        cur.execute("SELECT embedding_model, count(*) FROM chunks GROUP BY embedding_model")
+        stamped_values = {r[0]: r[1] for r in cur.fetchall()}
+        report_identity = identity_census(stamped_values,
+                                          tuple(identity_row) if identity_row else None,
+                                          total)
+    else:
+        report_identity = {"identity_recorded": False, "identity_model": None,
+                           "identity_dims": None, "identity_source": None,
+                           "identity_stamped": 0,
+                           "identity_coverage_pct": coverage_pct(total, 0),
+                           "identity_distinct_values": [],
+                           "identity_mismatched_chunks": 0}
+    return {**report_identity, "documents": documents, "total_chunks": total, "hashed": hashed,
             "coverage_pct": coverage_pct(total, hashed), "drift": drift,
             "orphan_chunks": orphans, "chunk_index_discontinuities": discont,
             "duplicate_groups": groups, "duplicate_chunks": covered}

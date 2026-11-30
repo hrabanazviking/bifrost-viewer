@@ -79,6 +79,22 @@ POST /api/google/sync               S-015 change-feed sync for a connection (cur
 GET  /api/google/conflicts          S-015 list sync conflicts with both sides' hashes and revisions
 POST /api/google/conflicts/{id}/resolve  S-015 resolve a conflict (keep_local | keep_remote | keep_both; losing backup kept)
 POST /api/google/revoke             S-015 revoke a Google connection (OAuth revoke + local token deleted + marked revoked)
+GET  /api/longhouse                 S-016 Project Longhouse owner dashboard (status counts, active cap, decisions needed)
+GET  /api/longhouse/projects        S-016 list projects (optional ?status= filter)
+POST /api/longhouse/projects        S-016 create a project (active cap enforced; completed needs exit criterion)
+GET  /api/longhouse/projects/{id}   S-016 project detail: tasks, repositories, dependencies, documents, critical path, timeline
+POST /api/longhouse/projects/{id}/status  S-016 status change recorded as an 11.5 event (actor/source/before/after/evidence/correlation)
+POST /api/longhouse/projects/{id}/tasks   S-016 create a task (registry only; never touches the corpus)
+POST /api/longhouse/tasks/{id}/status     S-016 task status change recorded as an 11.5 event
+POST /api/longhouse/projects/{id}/dependencies  S-016 add a task dependency (cycles refused)
+POST /api/longhouse/projects/{id}/repositories  S-016 register a repository (local path and/or remote URL)
+POST /api/longhouse/repositories/{id}/sync-local   S-016 read-only local git metadata sync (deduped by head revision)
+POST /api/longhouse/repositories/{id}/sync-github  S-016 read-only GitHub metadata sync (GET only; deduped by event key/revision)
+GET  /api/longhouse/ideas           S-016 idea vault list (backlog records only; never launches sessions)
+POST /api/longhouse/ideas           S-016 add a backlog idea (launches_session is always false)
+POST /api/longhouse/projects/{id}/documents  S-016 link a corpus document by stable ID
+GET  /api/longhouse/search?q=...    S-016 search projects, tasks, linked documents and ideas
+POST /api/longhouse/events/{id}/corroborate  S-016 corroborate a provisional agent-reported status event
 POST /api/refresh                   invalidate caches; equivalent to POST /api/graph/build
 
 All API endpoints require a token via ?token=… or Authorization: Bearer …
@@ -2745,10 +2761,265 @@ def google_revoke(payload: dict = Body(...), _=Depends(require_token)):
     return orj(out)
 
 
+# --- Project Longhouse (roadmap S-016, Phase 8; sections 11.1-11.6 + 19 S-016) ---
+# Owner dashboard over scripts/longhouse.py: the project registry lives
+# ONLY in its own namespaced SQLite DB; documents link to the corpus by
+# stable IDs, so task edits never touch the corpus or trigger a Skein
+# rebuild. GitHub sync is read-only (GET only, token from env at call
+# time, never stored). Ideas are records only -- nothing here launches
+# a coding session.
+
+_longhouse_store_cache: dict = {}
+_longhouse_store_lock = threading.Lock()
+_longhouse_lib_cache: dict = {}
+
+
+def _longhouse_lib():
+    if "module" not in _longhouse_lib_cache:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "longhouse", PROJECT / "scripts" / "longhouse.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _longhouse_lib_cache["module"] = module
+    return _longhouse_lib_cache["module"]
+
+
+def _longhouse_store():
+    lib = _longhouse_lib()
+    path = str(lib.resolve_longhouse_db_path())
+    with _longhouse_store_lock:
+        cached = _longhouse_store_cache.get("store")
+        if cached is not None and _longhouse_store_cache.get("path") == path:
+            return cached
+        if cached is not None:
+            cached.close()
+        store = lib.LonghouseStore(path)
+        _longhouse_store_cache.update({"store": store, "path": path})
+        return store
+
+
+def _longhouse_http(exc) -> HTTPException:
+    status = 404 if exc.code in ("project_not_found", "task_not_found", "repository_not_found", "event_not_found") else 409 if exc.code in ("active_limit_reached", "exit_criterion_required", "dependency_cycle", "dependency_exists") else 400
+    return HTTPException(status, detail=f"{exc.code}: {exc.message}")
+
+
+@app.get("/api/longhouse")
+@safely("longhouse_dashboard")
+def longhouse_dashboard(_=Depends(require_token)):
+    return orj(_longhouse_store().dashboard())
+
+
+@app.get("/api/longhouse/projects")
+@safely("longhouse_projects_list")
+def longhouse_projects_list(status: str = None, _=Depends(require_token)):
+    projects = _longhouse_store().list_projects(status=status)
+    return orj({"projects": projects, "count": len(projects)})
+
+
+@app.post("/api/longhouse/projects")
+@safely("longhouse_project_create")
+def longhouse_project_create(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        project = _longhouse_store().create_project(
+            payload.get("name") or "", description=payload.get("description"),
+            status=payload.get("status") or "queued",
+            exit_criterion=payload.get("exit_criterion"),
+            source_of_truth=payload.get("source_of_truth"),
+            actor=payload.get("actor"), source=payload.get("source"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"project": project, **project})
+
+
+@app.get("/api/longhouse/projects/{project_id}")
+@safely("longhouse_project_detail")
+def longhouse_project_detail(project_id: str, _=Depends(require_token)):
+    lib = _longhouse_lib()
+    store = _longhouse_store()
+    try:
+        project = store.get_project(project_id)
+        pid = project["id"]
+        detail = {"project": project, "tasks": store.list_tasks(pid),
+                  "repositories": store.list_repositories(pid),
+                  "dependencies": store.list_dependencies(pid),
+                  "documents": store.list_doc_links(pid),
+                  "critical_path": store.critical_path(pid),
+                  "timeline": store.timeline(pid)}
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj(detail)
+
+
+@app.post("/api/longhouse/projects/{project_id}/status")
+@safely("longhouse_project_status")
+def longhouse_project_status(project_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        out = _longhouse_store().set_project_status(
+            project_id, payload.get("status") or "", actor=payload.get("actor"),
+            source=payload.get("source"), evidence=payload.get("evidence"),
+            correlation_id=payload.get("correlation_id") or payload.get("job_id"),
+            exit_criterion=payload.get("exit_criterion"),
+            provisional=bool(payload.get("provisional")))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"project": out, **out})
+
+
+@app.post("/api/longhouse/projects/{project_id}/tasks")
+@safely("longhouse_task_create")
+def longhouse_task_create(project_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        task = _longhouse_store().create_task(
+            project_id, payload.get("title") or "", workstream_id=payload.get("workstream_id"),
+            milestone_id=payload.get("milestone_id"), exit_criterion=payload.get("exit_criterion"),
+            assignee=payload.get("assignee"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"task": task, **task})
+
+
+@app.post("/api/longhouse/tasks/{task_id}/status")
+@safely("longhouse_task_status")
+def longhouse_task_status(task_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        out = _longhouse_store().set_task_status(
+            task_id, payload.get("status") or "", actor=payload.get("actor"),
+            source=payload.get("source"), evidence=payload.get("evidence"),
+            correlation_id=payload.get("correlation_id") or payload.get("job_id"),
+            exit_criterion=payload.get("exit_criterion"),
+            provisional=bool(payload.get("provisional")))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"task": out, **out})
+
+
+@app.post("/api/longhouse/projects/{project_id}/dependencies")
+@safely("longhouse_dependency_create")
+def longhouse_dependency_create(project_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        dep = _longhouse_store().add_dependency(
+            project_id, payload.get("from_task_id") or "", payload.get("to_task_id") or "",
+            kind=payload.get("kind") or "blocks")
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"dependency": dep, **dep})
+
+
+@app.post("/api/longhouse/projects/{project_id}/repositories")
+@safely("longhouse_repository_create")
+def longhouse_repository_create(project_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        repo = _longhouse_store().add_repository(
+            project_id, payload.get("name") or "", local_path=payload.get("local_path"),
+            remote_url=payload.get("remote_url"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"repository": repo, **repo})
+
+
+@app.post("/api/longhouse/repositories/{repository_id}/sync-local")
+@safely("longhouse_repository_sync_local")
+def longhouse_repository_sync_local(repository_id: str, payload: dict = Body(default={}), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        out = _longhouse_store().sync_local_repository(repository_id, actor=payload.get("actor"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"repository": out, **out})
+
+
+@app.post("/api/longhouse/repositories/{repository_id}/sync-github")
+@safely("longhouse_repository_sync_github")
+def longhouse_repository_sync_github(repository_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    if not payload.get("owner_repo"):
+        raise HTTPException(400, detail="missing_owner_repo: sync-github needs owner_repo")
+    try:
+        out = _longhouse_store().sync_github_repository(
+            repository_id, payload["owner_repo"], actor=payload.get("actor"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj(out)
+
+
+@app.get("/api/longhouse/ideas")
+@safely("longhouse_ideas_list")
+def longhouse_ideas_list(_=Depends(require_token)):
+    ideas = _longhouse_store().list_ideas()
+    return orj({"ideas": ideas, "count": len(ideas)})
+
+
+@app.post("/api/longhouse/ideas")
+@safely("longhouse_idea_create")
+def longhouse_idea_create(payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        idea = _longhouse_store().create_idea(
+            payload.get("title") or "", detail=payload.get("detail"),
+            project_id=payload.get("project_id"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"idea": idea, **idea})
+
+
+@app.post("/api/longhouse/projects/{project_id}/documents")
+@safely("longhouse_document_link")
+def longhouse_document_link(project_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    if payload.get("document_id") is None:
+        raise HTTPException(400, detail="missing_document_id: link needs a stable document_id")
+    try:
+        link = _longhouse_store().link_document(
+            project_id, payload["document_id"], title=payload.get("title"), ref=payload.get("ref"))
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"link": link, **link})
+
+
+@app.get("/api/longhouse/search")
+@safely("longhouse_search")
+def longhouse_search(q: str = "", _=Depends(require_token)):
+    return orj(_longhouse_store().search(q))
+
+
+@app.post("/api/longhouse/events/{event_id}/corroborate")
+@safely("longhouse_event_corroborate")
+def longhouse_event_corroborate(event_id: str, payload: dict = Body(...), _=Depends(require_token)):
+    lib = _longhouse_lib()
+    payload = payload or {}
+    try:
+        ev = _longhouse_store().corroborate_event(event_id, evidence=payload.get("evidence") or "")
+    except lib.LonghouseError as exc:
+        raise _longhouse_http(exc) from None
+    return orj({"event": ev, **ev})
+
+
 @app.get("/watchtower")
 def watchtower_page():
     return FileResponse(PROJECT / "static" / "watchtower.html")
 
+
+
+@app.get("/longhouse")
+def longhouse_page():
+    return FileResponse(PROJECT / "static" / "longhouse.html")
 
 
 @app.get("/jobs")

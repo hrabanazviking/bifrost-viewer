@@ -20,6 +20,7 @@ POST /api/graph/build               kick off (or rebuild) the graph cache in bac
 GET  /api/chunk/{id}                full chunk text
 GET  /api/cluster-names             LLM-named HDBSCAN clusters (cached)
 GET  /api/search?q=…&hyde=0         hybrid search; hyde=1 swaps query for hypothetical answer
+GET  /api/gate/evidence?q=...&k=...   compact shaped evidence for yes/no gate consumers (stage one; full text via /api/chunk/{id})
 GET  /api/path?a=ID&b=ID            shortest-path through the similarity graph (Dijkstra)
 GET  /api/skein/status              Skein KG build state + counts
 POST /api/skein/build               kick off Skein build in background
@@ -1451,6 +1452,96 @@ def search(q: str, k: int = 12, hyde: int = 0, _=Depends(require_token)):
     return orj({"query": q, "hyde_used": bool(hyde_doc), "hyde_doc": hyde_doc,
                 "hits": _hybrid_hits(q, embedding, k), "search_mode": "hybrid", "degraded": False},
                headers={"X-Embed-Cache": "hit" if embed_cache_hit else "miss"})
+
+
+# ─── Gate evidence connection (yes/no gate consumers) ─────────────────────
+#
+# GET /api/gate/evidence?q=...&k=... — a compact, read-only evidence feed
+# for gate/judge systems (HugrGate and kin) that reach binary verdicts
+# and do not need full search payloads. Stage one of a two-stage
+# pattern: the gate reads small shaped hits (title + ~600-char snippet)
+# and fetches a full chunk via GET /api/chunk/{id} only when a snippet
+# is not enough. Retrieval is the SAME hybrid composition as /api/search
+# (cached_query_embedding + _hybrid_hits, keyword fallback when the
+# embedder is down); this layer adds shaping plus a bounded cache.
+
+_GATE_SNIPPET_CHARS = 600
+_GATE_K_DEFAULT = 3
+_GATE_K_MAX = 10
+_GATE_CACHE_MAX = 128
+_GATE_CACHE_TTL_S = 120.0
+_gate_cache: OrderedDict = OrderedDict()
+_gate_cache_lock = threading.Lock()
+
+
+def _gate_cache_get(key):
+    now = time.monotonic()
+    with _gate_cache_lock:
+        entry = _gate_cache.get(key)
+        if entry is None:
+            return None
+        stamped, payload = entry
+        if now - stamped > _GATE_CACHE_TTL_S:
+            del _gate_cache[key]
+            return None
+        _gate_cache.move_to_end(key)
+        return payload
+
+
+def _gate_cache_put(key, payload) -> None:
+    with _gate_cache_lock:
+        _gate_cache[key] = (time.monotonic(), payload)
+        _gate_cache.move_to_end(key)
+        while len(_gate_cache) > _GATE_CACHE_MAX:
+            _gate_cache.popitem(last=False)
+
+
+def _gate_evidence_hits(query: str, k: int):
+    """Shared hybrid retrieval, shaped for gate consumers."""
+    try:
+        embedding, _cache_hit = cached_query_embedding(query)
+        raw = _hybrid_hits(query, embedding, k)
+        search_mode, degraded = "hybrid", False
+    except Exception as exc:
+        log.warning("gate evidence: semantic path unavailable; keyword fallback: %s", exc)
+        raw = _keyword_hits(query, k)
+        search_mode, degraded = "keyword", True
+    if not raw:
+        return search_mode, degraded, []
+    ids = [row["id"] for row in raw]
+    with db_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT c.id, c.text, d.title FROM chunks c "
+            "JOIN documents d ON c.document_id = d.id WHERE c.id = ANY(%s)",
+            (ids,))
+        enrichment = {cid: (text, title) for cid, text, title in cur.fetchall()}
+    hits = []
+    for row in raw:
+        text, title = enrichment.get(row["id"], ("", ""))
+        hits.append({"doc_id": row["doc_id"], "chunk_id": row["id"],
+                     "title": title, "score": float(row.get("score") or 0.0),
+                     "snippet": (text or "")[:_GATE_SNIPPET_CHARS]})
+    return search_mode, degraded, hits
+
+
+@app.get("/api/gate/evidence")
+@safely("gate_evidence")
+def gate_evidence(q: str, k: int = _GATE_K_DEFAULT, _=Depends(require_token)):
+    if not q or not q.strip():
+        raise HTTPException(status_code=400, detail="empty query")
+    if len(q) > 10000:
+        raise HTTPException(status_code=400, detail="query too long (max 10000 chars)")
+    k = max(1, min(int(k), _GATE_K_MAX))
+    started = time.perf_counter()
+    key = (q, k)
+    shaped = _gate_cache_get(key)
+    if shaped is None:
+        shaped = _gate_evidence_hits(q, k)
+        _gate_cache_put(key, shaped)
+    search_mode, degraded, hits = shaped
+    return orj({"query": q, "search_mode": search_mode, "degraded": degraded,
+                "took_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                "hits": hits})
 
 
 @app.get("/api/path")

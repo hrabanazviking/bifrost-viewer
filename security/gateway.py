@@ -114,6 +114,7 @@ class SecurityGateway:
             self._global_budget(store, window)
         scope.setdefault("state", {})["principal"] = principal
         costs = {"/api/search": "query_request_cost", "/api/skry": "query_request_cost",
+                 "/api/gate/evidence": "query_request_cost",
                  "/api/path": "query_request_cost", "/api/ingest/url": "query_request_cost",
                  "/api/graph": "graph_request_cost", "/api/skein/graph": "graph_request_cost"}
         cost = store.limits[costs[scope["path"]]] if scope["path"] in costs else 1

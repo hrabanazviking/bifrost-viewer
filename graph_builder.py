@@ -26,6 +26,26 @@ import orjson
 PROJECT = Path(__file__).parent.resolve()
 sys.path.insert(0, str(PROJECT))
 
+# docs/bugs/0023: cap the BLAS/numba thread pools BEFORE numpy/umap load
+# (they arrive via the viewer import below). The viewer passes the
+# governor's pace profile as BIFROST_BUILD_* env; a standalone run derives
+# the gentle attempt-0 profile locally. An operator-set variable wins.
+import build_governor as _bg  # noqa: E402
+
+
+def _apply_thread_profile() -> int:
+    threads = os.environ.get("BIFROST_BUILD_THREADS")
+    if not threads:
+        threads = str(_bg.pace_profile(0, _bg.sample_resources())["threads"])
+    for var in _bg.THREAD_ENV_VARS:
+        if var not in os.environ:
+            os.environ[var] = threads
+    return int(threads)
+
+
+_BUILD_THREADS = _apply_thread_profile()
+_GOVERNOR_LOG = Path(os.environ.get("VIEWER_LOG_DIR", str(PROJECT / "logs"))) / "build_governor.log"
+
 # Import shared build logic from the viewer module
 from viewer import build_graph, cache_path, CACHE_DIR  # noqa: E402
 from runtime_support import atomic_json, publish_graph  # noqa: E402
@@ -52,7 +72,19 @@ def status_path(fp: str) -> Path:
 # from "wedged in a stage" (stage ceiling) and "dead" (no heartbeat).
 HEARTBEAT_SEC = 20.0
 _status_lock = threading.Lock()
-_stage_state: dict = {"name": None, "since": 0.0}
+_stage_state: dict = {"name": None, "since": 0.0, "cpu_start": 0.0}
+_yield_state: dict = {"yielding": False}
+
+
+def _cpu_seconds() -> float:
+    """This process's user+system CPU time -- the watchdog's tier-3 proof
+    that a long stage is working, not wedged (docs/bugs/0023)."""
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_SELF)
+        return ru.ru_utime + ru.ru_stime
+    except Exception:
+        return 0.0
 
 
 def write_status(fp: str, **fields) -> None:
@@ -75,12 +107,20 @@ def write_status(fp: str, **fields) -> None:
 
 def _heartbeat(fp: str, stop: threading.Event) -> None:
     """Rewrite the status file every HEARTBEAT_SEC so its mtime keeps
-    proving liveness while a long stage computes in silence."""
+    proving liveness while a long stage computes in silence. Also carries
+    the process CPU time and a resource sample (docs/bugs/0023) so the
+    watchdog can tell a slow-but-working stage from a wedged one."""
     while not stop.wait(HEARTBEAT_SEC):
         try:
+            res = _bg.sample_resources()
             write_status(fp,
                          heartbeat_at=datetime.datetime.now().isoformat(),
-                         stage_since=_stage_state["since"])
+                         stage_since=_stage_state["since"],
+                         stage_cpu_start=_stage_state.get("cpu_start"),
+                         cpu_seconds=_cpu_seconds(),
+                         yielding=_yield_state["yielding"],
+                         load_ratio=res.get("load_ratio"),
+                         mem_frac=res.get("mem_frac"))
         except Exception:
             pass
 
@@ -95,13 +135,25 @@ def main() -> int:
     if entity:
         fp = "entity_" + fp
 
-    # Be nice to the rest of the system — graph build is not interactive
+    # Be nice to the rest of the system — graph build is not interactive.
+    # docs/bugs/0023: the governor ladder sets the level (10 at gentlest,
+    # +3 per retry, up to 19); IO goes idle-class, best-effort.
     try:
-        os.nice(5)
+        os.nice(int(os.environ.get("BIFROST_BUILD_NICE", "10")))
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).syscall(252, 1, 0, (3 << 13) | 0)
     except Exception:
         pass
 
-    _stage_state.update({"name": "queued", "since": time.time()})
+    _stage_state.update({"name": "queued", "since": time.time(),
+                         "cpu_start": _cpu_seconds()})
+    _bg.audit(_GOVERNOR_LOG, "builder-start", fp=fp,
+              attempt=os.environ.get("BIFROST_BUILD_ATTEMPT", "?"),
+              threads=_BUILD_THREADS,
+              nice=os.environ.get("BIFROST_BUILD_NICE", "?"))
     write_status(fp, running=True, stage="queued", progress=0.0,
                  started_at=datetime.datetime.now().isoformat(),
                  stage_since=_stage_state["since"],
@@ -114,18 +166,26 @@ def main() -> int:
 
     def progress(stage: str, frac: float) -> None:
         if stage != _stage_state["name"]:
-            _stage_state.update({"name": stage, "since": time.time()})
+            _stage_state.update({"name": stage, "since": time.time(),
+                                 "cpu_start": _cpu_seconds()})
         write_status(fp, stage=stage, progress=float(frac),
-                     stage_since=_stage_state["since"])
+                     stage_since=_stage_state["since"],
+                     stage_cpu_start=_stage_state.get("cpu_start"),
+                     cpu_seconds=_cpu_seconds())
 
+    ckpt = None if entity else _bg.Checkpoints(CACHE_DIR, source_fp)
+    pace = _make_pace(fp, progress)
     try:
-        target, g = _compute_graph(source_fp, entity, progress)
+        target, g = _compute_graph(source_fp, entity, progress, pace=pace, ckpt=ckpt)
         publish_graph(target, g, "skein_graph_" if entity else "graph_")
+        if ckpt:
+            ckpt.clear()
 
         write_status(fp, running=False, stage="done", progress=1.0,
                      finished_at=datetime.datetime.now().isoformat(),
                      error=None, stall_kills=0)
         log.info("graph build complete · fp=%s · cache=%s", fp, target.name)
+        _bg.audit(_GOVERNOR_LOG, "builder-done", fp=fp, cache=target.name)
         return 0
     except Exception as e:
         tb = traceback.format_exc()
@@ -133,6 +193,7 @@ def main() -> int:
                      finished_at=datetime.datetime.now().isoformat(),
                      error=str(e))
         log.error("graph build FAILED · fp=%s\n%s", fp, tb)
+        _bg.audit(_GOVERNOR_LOG, "builder-failed", fp=fp, error=str(e))
         return 1
     finally:
         _stop_heartbeat.set()
@@ -140,7 +201,43 @@ def main() -> int:
         close_pool()
 
 
-def _compute_graph(source_fp: str, entity: bool, progress) -> tuple[Path, dict]:
+def _make_pace(fp: str, progress):
+    """Cooperative yield gate (docs/bugs/0023): before each heavy stage,
+    wait -- in heartbeated, status-visible sleeps -- until the machine is
+    calm. Other work on the box always wins. After YIELD_MAX_SEC the build
+    proceeds at its (already throttled) pace rather than never, unless
+    memory is critically low, where waiting is the only safe choice."""
+    def pace(next_stage: str, frac: float) -> None:
+        waited = 0.0
+        while True:
+            res = _bg.sample_resources()
+            calm = _bg.machine_calm(res)
+            mem_frac = res.get("mem_frac")
+            hard_low = mem_frac is not None and mem_frac < _bg.HARD_MEM_FRAC
+            if calm is True or calm is None:
+                break
+            if not hard_low and waited >= _bg.YIELD_MAX_SEC:
+                break
+            if not _yield_state["yielding"]:
+                _yield_state["yielding"] = True
+                log.info("yielding before %s · load_ratio=%s mem_frac=%s",
+                         next_stage, res.get("load_ratio"), mem_frac)
+                _bg.audit(_GOVERNOR_LOG, "yield-start", fp=fp, stage=next_stage,
+                          load_ratio=res.get("load_ratio"), mem_frac=mem_frac)
+            progress(f"yielding · waiting for a calmer machine (before {next_stage})",
+                     max(0.0, frac - 0.01))
+            time.sleep(_bg.YIELD_POLL_SEC)
+            waited += _bg.YIELD_POLL_SEC
+        if _yield_state["yielding"]:
+            _yield_state["yielding"] = False
+            write_status(fp, yielding=False)
+            _bg.audit(_GOVERNOR_LOG, "yield-end", fp=fp, stage=next_stage,
+                      waited_sec=waited)
+            log.info("yield over after %.0fs · proceeding to %s", waited, next_stage)
+    return pace
+
+
+def _compute_graph(source_fp: str, entity: bool, progress, pace=None, ckpt=None) -> tuple[Path, dict]:
     if entity:
         from viewer import _build_skein_graph, db_conn, _skein_fingerprint
         target = CACHE_DIR / f"skein_graph_{source_fp}.json"
@@ -152,9 +249,16 @@ def _compute_graph(source_fp: str, entity: bool, progress) -> tuple[Path, dict]:
     else:
         from viewer import fingerprint
         target = cache_path(source_fp)
-        graph = build_graph(source_fp, progress=progress)
+        graph = build_graph(source_fp, progress=progress, pace=pace, ckpt=ckpt)
         if fingerprint() != source_fp:
-            raise RuntimeError("corpus changed during build; will retry with its new fingerprint")
+            # docs/bugs/0023: publish anyway. The graph faithfully covers
+            # the corpus as loaded at build start; throwing away hours of
+            # finished work because one document landed mid-build is what
+            # kept the graph permanently stale. The viewer debounces ONE
+            # follow-up build for the newer fingerprint.
+            log.warning("corpus changed during build · publishing graph "
+                        "for fp=%s anyway (docs/bugs/0023)", source_fp)
+            _bg.audit(_GOVERNOR_LOG, "publish-drifted", fp=source_fp)
     return target, graph
 
 

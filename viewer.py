@@ -152,6 +152,7 @@ from security.queue import IngestQueue
 from security.routes import router as security_router
 from security.connections import router as connection_router
 from runtime_support import atomic_json, valid_graph
+import build_governor as bg
 from inference import from_environment
 
 
@@ -231,7 +232,11 @@ BUILD_STALL_AFTER_SEC = int(os.environ.get("VIEWER_BUILD_STALL_AFTER_SEC", "600"
 # stall-kill breaker makes a kill-respawn loop impossible: after
 # BUILD_MAX_STALL_KILLS watchdog kills of one fingerprint, automatic
 # respawn stops until a human forces a build (POST /api/graph/build).
-BUILD_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_BUILD_STAGE_CEILING_SEC", "3600"))
+# docs/bugs/0023: paced builds are slow BY DESIGN (Volmarr, 2026-12-26),
+# so the stage ceiling is now only a backstop for a truly stuck stage.
+# The primary wedge detector is the CPU-progress tier in
+# _watchdog_check, and build_governor owns retry pacing/parking.
+BUILD_STAGE_CEILING_SEC = int(os.environ.get("VIEWER_BUILD_STAGE_CEILING_SEC", "21600"))
 BUILD_MAX_STALL_KILLS = int(os.environ.get("VIEWER_BUILD_MAX_STALL_KILLS", "2"))
 # H5 (docs/hardening/PLAN.md): Skein build supervision mirrors the graph
 # pattern — a status file (CACHE_DIR/skein_build_status.json) heartbeated
@@ -724,13 +729,23 @@ def _empty_graph_payload(fp: str) -> dict:
     return {"chunk": empty, "document": empty}
 
 
-def build_graph(fp: str, progress=None) -> dict:
+def build_graph(fp: str, progress=None, pace=None, ckpt=None) -> dict:
     """Compute chunk-level + doc-level graphs in one pass.
 
     Orchestrator: each named phase is a helper above. `progress` is called
     with (stage_name, fraction) at each major checkpoint so the subprocess
-    can report live state via build_status_<fp>.json.
+    can report live state via build_status_<fp>.json. `pace` (docs/bugs/
+    0023) is called before each heavy phase so the builder can yield to a
+    busy machine; `ckpt` lets a killed build resume after its last saved
+    stage instead of starting over.
     """
+    def gate(name: str, frac: float) -> None:
+        if pace:
+            try:
+                pace(name, frac)
+            except Exception:
+                pass
+
     def step(name: str, frac: float) -> None:
         if progress:
             try:
@@ -754,14 +769,36 @@ def build_graph(fp: str, progress=None) -> dict:
     n = len(rows)
     doc_meta = {r[1]: (r[5], r[6], r[7]) for r in rows}
 
-    step(f"UMAP projection ({n} chunks)", 0.08)
-    coords = _project_umap_3d(embeddings, n)
+    coords = ckpt.load_array("umap_coords", n) if ckpt else None
+    if coords is not None:
+        step(f"UMAP projection ({n} chunks) · checkpoint resumed", 0.08)
+    else:
+        gate(f"UMAP projection ({n} chunks)", 0.08)
+        step(f"UMAP projection ({n} chunks)", 0.08)
+        coords = _project_umap_3d(embeddings, n)
+        if ckpt:
+            ckpt.save_array("umap_coords", coords)
 
-    cluster_ids = _cluster_chunks(unit, n, step)
+    cluster_ids = ckpt.load_array("cluster_ids", n) if ckpt else None
+    if cluster_ids is not None:
+        step("HDBSCAN clustering · checkpoint resumed", 0.55)
+    else:
+        gate("HDBSCAN clustering", 0.5)
+        cluster_ids = _cluster_chunks(unit, n, step)
+        if ckpt:
+            ckpt.save_array("cluster_ids", cluster_ids)
 
-    step("computing edge labels (tf-idf)", 0.72)
-    term_sets = _compute_term_sets(texts)
+    term_sets = ckpt.load_pickle("term_sets", n) if ckpt else None
+    if term_sets is not None:
+        step("computing edge labels (tf-idf) · checkpoint resumed", 0.72)
+    else:
+        gate("computing edge labels (tf-idf)", 0.7)
+        step("computing edge labels (tf-idf)", 0.72)
+        term_sets = _compute_term_sets(texts)
+        if ckpt:
+            ckpt.save_pickle("term_sets", term_sets)
 
+    gate("computing top-K edges", 0.8)
     step("computing top-K edges", 0.82)
     links = _build_top_k_edges(unit, ids, term_sets, n)
 
@@ -794,6 +831,38 @@ def _build_status_path(fp: str) -> Path:
     return CACHE_DIR / f"build_status_{fp}.json"
 
 
+def _governor_state_path() -> Path:
+    return CACHE_DIR / "build_governor.json"
+
+
+def _governor_log_path() -> Path:
+    return LOG_DIR / "build_governor.log"
+
+
+def _governor_record_failure(fp: str, reason: str, key: str) -> None:
+    """Feed one build failure into the adaptive ladder (docs/bugs/0023):
+    slower retry after an escalating wait, park at the attempt bound."""
+    try:
+        state = bg.load_state(_governor_state_path())
+        if bg.record_failure(state, fp, reason, time.time(), key):
+            bg.save_state(_governor_state_path(), state)
+            bg.audit(_governor_log_path(), "failure", fp=fp,
+                     attempts=state["attempts"], parked=state["parked"],
+                     next_retry_at=state["next_retry_at"], reason=reason)
+    except Exception:
+        pass
+
+
+def _governor_record_success(fp: str) -> None:
+    try:
+        state = bg.load_state(_governor_state_path())
+        if bg.record_success(state, fp, time.time()):
+            bg.save_state(_governor_state_path(), state)
+            bg.audit(_governor_log_path(), "success", fp=fp)
+    except Exception:
+        pass
+
+
 def _read_build_status(fp: str) -> dict:
     default = {"running": False, "stage": "idle", "progress": 0.0,
                "started_at": None, "finished_at": None, "error": None, "fingerprint": fp}
@@ -822,42 +891,62 @@ def kick_off_build(force: bool = False) -> bool:
             return False
         if not force and _graph_cache_valid(fp):
             return False
-        # docs/bugs/0021: loop guard — a fingerprint whose builds the
-        # watchdog has already killed BUILD_MAX_STALL_KILLS times is not
-        # respawned automatically; a forced build (a human hand) resets
-        # the count. The count rides in the status file so it survives
-        # both respawns and viewer restarts.
+        # docs/bugs/0023: the build governor owns respawn policy now.
+        # Debounce coalesces an ingest burst into ONE build of the newest
+        # fingerprint; failures retry after escalating waits at slower
+        # paces; after VIEWER_BUILD_MAX_ATTEMPTS the ladder parks until a
+        # new fingerprint (a real trigger) or a forced build re-arms it.
+        # The 0021 stall_kills count still rides in the status file for
+        # display; the governor's persisted state is the authority, and
+        # every decision lands in logs/build_governor.log.
         prev_status = _read_build_status(fp)
         stall_kills = int(prev_status.get("stall_kills") or 0)
+        gstate = bg.load_state(_governor_state_path())
+        gchanged = bg.observe_fingerprint(gstate, fp, time.time())
+        allowed, greason, attempt = bg.decision(gstate, fp, time.time(), force=force)
         if force:
             stall_kills = 0
-        elif stall_kills >= BUILD_MAX_STALL_KILLS:
-            atomic_json(_build_status_path(fp), {
-                "running": False, "stage": "loop-guard",
-                "fingerprint": fp, "stall_kills": stall_kills,
-                "error": (f"watchdog killed {stall_kills} builds of this "
-                          "fingerprint; automatic respawn stopped "
-                          "(docs/bugs/0021) — force a build to retry"),
-            })
-            log.warning("graph build loop-guard: fp=%s stall_kills=%s — not respawning",
-                        fp, stall_kills)
+            gstate.update(attempts=0, parked=False, next_retry_at=0.0)
+            gchanged = True
+        if gstate.get("last_decision") != greason:
+            gstate["last_decision"] = greason
+            gchanged = True
+            bg.audit(_governor_log_path(), "decision", fp=fp, reason=greason,
+                     attempt=attempt)
+        if gchanged:
+            bg.save_state(_governor_state_path(), gstate)
+        if not allowed:
+            log.info("graph build deferred by governor (%s): fp=%s", greason, fp)
             return False
+        profile = bg.pace_profile(attempt, bg.sample_resources())
         log_path = LOG_DIR / f"graph_build_{time.time_ns()}.log"
         atomic_json(_build_status_path(fp), {
             "running": True, "stage": "queued", "progress": 0.0, "fingerprint": fp,
             "started_at": datetime.datetime.now().isoformat(), "error": None,
             "stall_kills": stall_kills,
+            "attempt": profile["attempt"], "threads": profile["threads"],
+            "nice": profile["nice"],
         })
+        build_env = {**os.environ,
+                     "BIFROST_BUILD_ATTEMPT": str(profile["attempt"]),
+                     "BIFROST_BUILD_THREADS": str(profile["threads"]),
+                     "BIFROST_BUILD_NICE": str(profile["nice"])}
         try:
             with log_path.open("w") as stream:
                 proc = subprocess.Popen([sys.executable, str(PROJECT / "graph_builder.py"), fp],
-                                        cwd=PROJECT, stdout=stream, stderr=subprocess.STDOUT)
+                                        cwd=PROJECT, stdout=stream, stderr=subprocess.STDOUT,
+                                        env=build_env)
         except Exception as exc:
             atomic_json(_build_status_path(fp), {"running": False, "stage": "failed", "error": str(exc)})
             raise
         _build_proc.update({"proc": proc, "fp": fp, "started_at": time.time(),
                             "log_path": str(log_path), "retry_after": time.time() + BUILD_RETRY_DELAY})
         log.info("spawned graph_builder pid=%s fp=%s", proc.pid, fp)
+        bg.record_spawn(gstate, fp, time.time())
+        bg.save_state(_governor_state_path(), gstate)
+        bg.audit(_governor_log_path(), "spawn", fp=fp, pid=proc.pid,
+                 attempt=profile["attempt"], threads=profile["threads"],
+                 nice=profile["nice"], reason=greason)
         return True
 
 
@@ -903,6 +992,13 @@ def _checked_build_status(fp: str) -> dict:
         if status.get("running") and (proc is None or (owned and proc.poll() is not None)):
             status.update(running=False, stage="failed", error="builder stopped before completion")
             atomic_json(_build_status_path(fp), status)
+    # docs/bugs/0023: outcomes feed the governor ladder (deduped there by
+    # build start, so repeated polls never double-count a failure).
+    if status.get("stage") == "failed" and not status.get("running"):
+        _governor_record_failure(fp, str(status.get("error") or "build failed"),
+                                 key=f"failed:{status.get('started_at')}")
+    elif status.get("stage") == "done":
+        _governor_record_success(fp)
     return _watchdog_check(status, fp)
 
 
@@ -911,18 +1007,28 @@ def _maintenance_tick() -> None:
     fp = fingerprint()
     with _build_proc_lock:
         proc = _build_proc["proc"]
-        if proc is not None and proc.poll() is None and _build_proc["fp"] != fp:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
-                proc.wait(timeout=5)
-            atomic_json(_build_status_path(_build_proc["fp"]), {
-                "running": False, "stage": "superseded", "error": "corpus changed; rebuilding latest data"})
-            _build_proc["retry_after"] = 0
+        running_fp = _build_proc.get("fp")
+    if proc is not None and proc.poll() is None and running_fp != fp:
+        # docs/bugs/0023: a running build is NO LONGER terminated when the
+        # corpus moves under it (the old terminate-and-restart is what
+        # kept builds starting over all afternoon on 2026-12-26). The
+        # running build publishes the graph for the fingerprint it was
+        # built from -- finished work is never thrown away -- and the
+        # governor's debounce starts ONE build for the newest fingerprint
+        # once the ingest burst settles. Noted once per new fingerprint.
+        try:
+            state = bg.load_state(_governor_state_path())
+            if state.get("noted_supersede_fp") != fp:
+                state["noted_supersede_fp"] = fp
+                bg.save_state(_governor_state_path(), state)
+                bg.audit(_governor_log_path(), "superseded-noted",
+                         running_fp=running_fp, current_fp=fp)
+        except Exception:
+            pass
     _checked_build_status(fp)
-    if not _graph_cache_valid(fp) and time.time() >= _build_proc.get("retry_after", 0):
+    if _graph_cache_valid(fp):
+        _governor_record_success(fp)
+    elif time.time() >= _build_proc.get("retry_after", 0):
         kick_off_build()
 
 
@@ -1133,6 +1239,7 @@ def _watchdog_check(st: dict, fp: str) -> dict:
     age = time.time() - status_file.stat().st_mtime
     st["status_age_seconds"] = round(age, 1)
     reason = None
+    stage_age = None
     if age > BUILD_STALL_AFTER_SEC:
         reason = (f"no heartbeat update for {age:.0f}s "
                   f"(threshold {BUILD_STALL_AFTER_SEC}s)")
@@ -1145,6 +1252,21 @@ def _watchdog_check(st: dict, fp: str) -> dict:
                 reason = (f"stage {st.get('stage')!r} ran {stage_age:.0f}s "
                           f"(ceiling {BUILD_STAGE_CEILING_SEC}s) with a live "
                           "heartbeat — wedged in stage")
+    if reason is None and stage_age is not None and not st.get("yielding"):
+        # docs/bugs/0023 tier 3 (CPU progress): a live builder in a long
+        # stage is healthy while it is actually consuming CPU -- paced
+        # builds are slow by design and must not be ceiling-killed for
+        # it. A stage that burns (almost) no CPU for a whole window is
+        # wedged even though its heartbeat thread lives. A yielding
+        # builder is exempt: waiting for a calmer machine is the design,
+        # not a wedge.
+        cpu_now, cpu_start = st.get("cpu_seconds"), st.get("stage_cpu_start")
+        if (isinstance(cpu_now, (int, float)) and isinstance(cpu_start, (int, float))
+                and stage_age > bg.CPU_STALL_SEC
+                and cpu_now - cpu_start < bg.CPU_MIN_ADVANCE_SEC):
+            reason = (f"stage {st.get('stage')!r} consumed only "
+                      f"{cpu_now - cpu_start:.0f}s CPU in {stage_age:.0f}s "
+                      "— wedged (docs/bugs/0023)")
     if reason is None:
         return st
     # Stalled. Kill the subprocess (if any) and mark accordingly.
@@ -1166,6 +1288,8 @@ def _watchdog_check(st: dict, fp: str) -> dict:
         atomic_json(status_file, st)
     except Exception:
         pass
+    _governor_record_failure(fp, f"stall-kill: {reason}",
+                             key=f"stall:{st.get('started_at')}")
     return st
 
 

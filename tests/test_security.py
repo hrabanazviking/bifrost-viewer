@@ -74,6 +74,21 @@ def test_non_expiring_key(store):
         store.authenticate(key["token"])
 
 
+def test_administrator_key(store):
+    key = store.create_key("Administrator", ["read", "ingest", "admin"], None, administrator=True)
+    assert key["expires"] is None
+    principal = store.authenticate(key["token"])
+    assert principal.scopes == {"read", "ingest", "admin"}
+    assert principal.rpm == store.limits["owner_requests_per_minute"]
+    listed = {row["id"]: row for row in store.list_keys()}
+    assert listed[key["id"]]["scopes"] == ["read", "ingest", "admin"]
+    with pytest.raises(AccessError):
+        store.create_key("Sneaky", ["admin"], 30)
+    with pytest.raises(AccessError):
+        store.create_key("Too fast", ["read"], 30, administrator=True,
+                         rpm=store.limits["owner_requests_per_minute"] + 1)
+
+
 def test_recovery_single_use_rotates_only_after_confirmation(store):
     old = store.owner_token()
     code = store.challenge("recovery", {"email": "owner@example.com"})

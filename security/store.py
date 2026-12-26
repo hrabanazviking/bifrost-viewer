@@ -143,14 +143,19 @@ class SecurityStore:
             raise AccessError("Invalid or expired access token", 401)
         return Principal(row["id"], frozenset(json.loads(row["scopes"])), row["rpm"], row["writes"], row["documents"], row["bytes"])
 
-    def create_key(self, name: str, scopes: list[str], days: int | None, **limits) -> dict:
-        if not name.strip() or len(name) > 120 or not scopes or not set(scopes) <= {"read", "ingest"}:
-            raise AccessError("AI keys may grant only read and ingest scopes", 400)
+    def create_key(self, name: str, scopes: list[str], days: int | None, administrator: bool = False, **limits) -> dict:
+        allowed = {"read", "ingest", "admin"} if administrator else {"read", "ingest"}
+        if not name.strip() or len(name) > 120 or not scopes or not set(scopes) <= allowed:
+            raise AccessError("Administrator keys may grant only read, ingest and admin scopes" if administrator
+                              else "AI keys may grant only read and ingest scopes", 400)
         if days is not None and not 1 <= days <= 365:
             raise AccessError("Expiry must be between 1 and 365 days, or None for a non-expiring key", 400)
+        if administrator:
+            limits.setdefault("rpm", self.limits["owner_requests_per_minute"])
         if any(not isinstance(value, int) or not 1 <= value <= self.limits[maximum]
                for key, value in limits.items()
-               for maximum in [{"rpm": "ai_requests_per_minute", "writes": "ai_writes_per_minute",
+               for maximum in [{"rpm": "owner_requests_per_minute" if administrator else "ai_requests_per_minute",
+                                "writes": "ai_writes_per_minute",
                                 "documents": "ai_documents_per_day", "bytes": "ai_bytes_per_day"}[key]]):
             raise AccessError("Key quotas must be positive and within server limits", 400)
         token, id = "bfa_" + secrets.token_urlsafe(32), secrets.token_hex(12)

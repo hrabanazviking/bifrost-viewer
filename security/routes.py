@@ -35,9 +35,10 @@ class CodeInput(BaseModel):
 
 class KeyInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    scopes: list[Literal["read", "ingest"]] = ["read"]
+    scopes: list[Literal["read", "ingest", "admin"]] = ["read"]
     days: int = Field(default=30, ge=1, le=365)
     non_expiring: bool = False
+    administrator: bool = False
     rpm: int | None = Field(default=None, ge=1)
     writes: int | None = Field(default=None, ge=1)
     documents: int | None = Field(default=None, ge=1)

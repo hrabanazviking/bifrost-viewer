@@ -143,11 +143,11 @@ class SecurityStore:
             raise AccessError("Invalid or expired access token", 401)
         return Principal(row["id"], frozenset(json.loads(row["scopes"])), row["rpm"], row["writes"], row["documents"], row["bytes"])
 
-    def create_key(self, name: str, scopes: list[str], days: int, **limits) -> dict:
+    def create_key(self, name: str, scopes: list[str], days: int | None, **limits) -> dict:
         if not name.strip() or len(name) > 120 or not scopes or not set(scopes) <= {"read", "ingest"}:
             raise AccessError("AI keys may grant only read and ingest scopes", 400)
-        if not 1 <= days <= 365:
-            raise AccessError("Expiry must be between 1 and 365 days", 400)
+        if days is not None and not 1 <= days <= 365:
+            raise AccessError("Expiry must be between 1 and 365 days, or None for a non-expiring key", 400)
         if any(not isinstance(value, int) or not 1 <= value <= self.limits[maximum]
                for key, value in limits.items()
                for maximum in [{"rpm": "ai_requests_per_minute", "writes": "ai_writes_per_minute",
@@ -157,9 +157,10 @@ class SecurityStore:
         with self.transaction() as db:
             if db.execute("SELECT COUNT(*) FROM keys WHERE revoked=0 AND id!='owner'").fetchone()[0] >= self.limits["active_keys"]:
                 raise AccessError("Active key limit reached; revoke unused keys", 429)
-            self._insert_key(db, id, token, name.strip(), scopes, time.time() + days * 86400, **limits)
+            expires = None if days is None else time.time() + days * 86400
+            self._insert_key(db, id, token, name.strip(), scopes, expires, **limits)
             self._audit(db, "key_created", id)
-        return {"id": id, "token": token, "scopes": scopes}
+        return {"id": id, "token": token, "scopes": scopes, "expires": expires}
 
     def list_keys(self) -> list[dict]:
         with self.transaction() as db:

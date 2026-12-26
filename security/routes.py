@@ -37,6 +37,7 @@ class KeyInput(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     scopes: list[Literal["read", "ingest"]] = ["read"]
     days: int = Field(default=30, ge=1, le=365)
+    non_expiring: bool = False
     rpm: int | None = Field(default=None, ge=1)
     writes: int | None = Field(default=None, ge=1)
     documents: int | None = Field(default=None, ge=1)
@@ -149,7 +150,10 @@ def key_routes(get_store, require_token, safely):
     @api.post("/api/admin/keys")
     @safely("key_create")
     def create_key(body: KeyInput, _=Depends(require_token)):
-        return get_store().create_key(**body.model_dump(exclude_none=True))
+        data = body.model_dump(exclude_none=True)
+        if data.pop("non_expiring", False):
+            data["days"] = None
+        return get_store().create_key(**data)
 
     @api.post("/api/admin/keys/{id}/revoke")
     @safely("key_revoke")

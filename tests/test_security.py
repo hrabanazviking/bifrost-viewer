@@ -63,6 +63,17 @@ def test_keys_expiry_revocation_and_no_plaintext_listing(store):
         store.create_key("Admin", ["admin"], 1)
 
 
+def test_non_expiring_key(store):
+    key = store.create_key("Permanent", ["read", "ingest"], None)
+    assert key["expires"] is None
+    assert store.authenticate(key["token"]).scopes == {"read", "ingest"}
+    listed = {row["id"]: row for row in store.list_keys()}
+    assert listed[key["id"]]["expires"] is None
+    store.revoke(key["id"])
+    with pytest.raises(AccessError):
+        store.authenticate(key["token"])
+
+
 def test_recovery_single_use_rotates_only_after_confirmation(store):
     old = store.owner_token()
     code = store.challenge("recovery", {"email": "owner@example.com"})

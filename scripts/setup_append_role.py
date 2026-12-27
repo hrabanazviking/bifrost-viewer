@@ -29,12 +29,12 @@ def provision(project: Path, state: Path):
         cur.execute(sql.SQL(action + " ROLE {} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION CONNECTION LIMIT 4 PASSWORD {}").format(sql.Identifier(ROLE), sql.Literal(password)))
         cur.execute(sql.SQL("COMMENT ON ROLE {} IS {}").format(sql.Identifier(ROLE), sql.Literal(MARKER)))
         cur.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(ROLE)))
-        for table in ["documents", "chunks"]:
+        for table in ["documents", "chunks", "embedding_identity"]:
             cur.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE {} TO {}").format(sql.Identifier(table), sql.Identifier(ROLE)))
             cur.execute("SELECT has_table_privilege(%s,%s,'UPDATE,DELETE,TRUNCATE,TRIGGER')", (ROLE, table))
             if cur.fetchone()[0]:
                 raise RuntimeError("API role inherits destructive privileges; setup rolled back")
-        cur.execute(sql.SQL("GRANT USAGE, SELECT ON SEQUENCE documents_id_seq,chunks_id_seq TO {}").format(sql.Identifier(ROLE)))
+        cur.execute(sql.SQL("GRANT USAGE, SELECT ON SEQUENCE documents_id_seq,chunks_id_seq,embedding_identity_id_seq TO {}").format(sql.Identifier(ROLE)))
         for setting, value in [("statement_timeout", "15s"), ("lock_timeout", "5s"), ("idle_in_transaction_session_timeout", "60s")]:
             cur.execute(sql.SQL("ALTER ROLE {} SET {} TO {}").format(sql.Identifier(ROLE), sql.Identifier(setting), sql.Literal(value)))
         cur.execute("SELECT has_schema_privilege(%s,'public','CREATE')", (ROLE,))

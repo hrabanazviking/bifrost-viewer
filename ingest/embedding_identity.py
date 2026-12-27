@@ -65,13 +65,18 @@ def ensure_embedding_identity(cur, configured_model, configured_dims,
                               source="recorded-at-ingest") -> dict:
     """Enforce-or-record the corpus embedding identity.
 
-    Creates the provenance table if absent. If an identity is
+    Creates the provenance table if absent (probed first, so a
+    least-privilege role that already has the table — e.g. the
+    append-only API worker — needs no DDL privilege). If an identity is
     recorded, the configured model/dims must match it exactly or
     EmbeddingIdentityMismatch is raised. If none is recorded, the
     configured identity is recorded with `source`. The caller owns
     the transaction/commit.
     """
-    cur.execute(IDENTITY_TABLE_DDL)
+    cur.execute("SELECT to_regclass('embedding_identity')")
+    row = cur.fetchone()
+    if row is None or row[0] is None:
+        cur.execute(IDENTITY_TABLE_DDL)
     recorded = fetch_identity(cur)
     if recorded is not None:
         rec_model, rec_dims, rec_source = recorded

@@ -61,7 +61,9 @@ class FakeCursor:
 
     def execute(self, sql, params=()):
         s = " ".join(sql.split())
-        if s.startswith("CREATE TABLE"):
+        if "to_regclass" in s:
+            self._result = [("embedding_identity",)]
+        elif s.startswith("CREATE TABLE"):
             self._result = []
         elif "FROM embedding_identity" in s and s.startswith("SELECT model"):
             self._result = [self.identity[-1]] if self.identity else []

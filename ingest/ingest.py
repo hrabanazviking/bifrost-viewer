@@ -224,7 +224,9 @@ def enforce_embedding_identity() -> dict:
     Mirrors the S-008 EmbeddingIdentity refusal pattern."""
     dimension = _target_dimension()
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("ALTER TABLE chunks ADD COLUMN IF NOT EXISTS embedding_model text")
+        cur.execute("SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.chunks') AND attname = 'embedding_model' AND NOT attisdropped")
+        if cur.fetchone() is None:
+            cur.execute("ALTER TABLE chunks ADD COLUMN embedding_model text")
         try:
             result = ensure_embedding_identity(cur, EMBED_MODEL, dimension)
         except EmbeddingIdentityMismatch as exc:

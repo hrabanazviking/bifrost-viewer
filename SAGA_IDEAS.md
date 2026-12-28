@@ -164,3 +164,16 @@ Default branch `main` at [`4f9ee930d0b1`](https://github.com/hrabanazviking/bifr
 5. In inspect_database, return a typed schema prerequisite failure before executing count queries when the required tables/columns are missing; test a fresh disposable schema and a complete one without attempting repair.
 6. In inspect_database, give full-corpus count checks a caller-configurable query deadline and explicit incomplete status instead of treating a timeout as a successful health result; exercise a mock cursor timeout and a full successful check.
 7. In inspect_database, make zero rows a distinguishable empty-corpus status rather than identical to a populated, fault-free corpus; test two fixture snapshots with matching vector metadata but different document counts.
+
+## 2026-12-28
+
+Default branch `main` at [`9628cceec078`](https://github.com/hrabanazviking/bifrost-viewer/tree/9628cceec0781e80ce81ee0c8fd6c7cf5e6ac8c0); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: clients/bifrost_client.py, ingest/embedding_identity.py, ingest/diagnostics.py.
+
+1. In clients/bifrost_client.py BifrostClient.request, reject fragments and ambiguous path forms before transport and explicitly admit only intended agent route grammar rather than a broad /api/ prefix; capture exchange invocations for valid search and malformed synthetic paths, verifying rejected requests never carry authorization.
+2. In clients/bifrost_client.py BifrostClient.request, serialize append JSON with allow_nan=False and handle encoding or nonserializable input as a safe local ClientError without echoing the payload; use stub exchange to verify malformed synthetic objects are never sent.
+3. In clients/bifrost_client.py validated_base, canonicalize a validated host's representation for equality of same-origin configuration while preserving explicit ports; test hostname case and IPv6 literal round-trip without accepting paths or credentials.
+4. In ingest/embedding_identity.py check_identity, distinguish model mismatch from dimension mismatch with stable typed diagnostic attributes; test both mismatch categories and unchanged human-facing message expectations.
+
+Limitations: Static source review only; no tests run or repository changes.

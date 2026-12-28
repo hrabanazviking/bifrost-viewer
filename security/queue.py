@@ -144,8 +144,18 @@ class IngestQueue:
 
     def _claim(self):
         with self.store.transaction() as db:
-            # Only this serial supervisor executes jobs. Repair an interrupted
-            # state update before claiming another job after a store outage.
+            # A committed claim has spent an attempt even if the supervisor
+            # never recorded its exit. Recover and enforce the ceiling in the
+            # same transaction, including queued rows after a limit reduction.
+            # An interrupted worker's exit (and corpus outcome) is unknown;
+            # never report a previous attempt's returncode as its exit.
+            db.execute("""UPDATE jobs SET status='failed',next_attempt=0,
+                       returncode=CASE WHEN status='running' THEN NULL ELSE returncode END,
+                       error_category=CASE WHEN status='running' THEN 'interrupted' ELSE 'attempt_limit' END
+                       WHERE status IN ('queued','running') AND attempts>=?""",
+                       (self.store.limits["job_attempts"],))
+            # Only this serial supervisor executes jobs. Requeue interrupted
+            # jobs with attempts remaining before claiming another job.
             db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
             row = db.execute("SELECT * FROM jobs WHERE status='queued' AND next_attempt<=? ORDER BY created LIMIT 1", (time.time(),)).fetchone()
             if row:
@@ -224,7 +234,7 @@ class IngestQueue:
         except Exception:
             log.warning("ingestion worker failed job=%s", job["id"], exc_info=True)
         if self.stop_event.is_set():
-            return  # restart requeues interrupted jobs; hash dedup makes replay safe
+            return  # restart recovers within budget; hash dedup makes replay safe
         self._finish(job, code, active, category)
 
     def _finish(self, job, code, active, category):

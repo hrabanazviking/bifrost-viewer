@@ -69,6 +69,82 @@ def test_exit_categories_control_automatic_retries(queue, store, monkeypatch, co
     assert state["error_category"] == category
 
 
+
+def test_interrupted_claims_spend_budget_and_release_queue_capacity(queue, store):
+    client = principal(store)
+    store.limits["job_attempts"] = 3
+    store.limits["retry_seconds"] = 0
+    first = queue.submit(client, "text", {"text": "first"}, "stable")["job_id"]
+    # A known previous worker failure must not be mistaken for the exit of a
+    # later interrupted claim.
+    queue._finish(queue._claim(), 20, True, None)
+    assert queue.states(client, first)[0]["returncode"] == 20
+    second = queue.submit(client, "text", {"text": "second"}, None)["job_id"]
+    for attempt in (2, 3):
+        queue = IngestQueue(store, queue.project, queue.env_file)
+        assert queue._claim()["id"] == first
+        assert queue.states(client, first)[0]["attempts"] == attempt
+    queue = IngestQueue(store, queue.project, queue.env_file)
+    # No fourth claim, and exhausted work must not starve the next job.
+    assert queue._claim()["id"] == second
+    failed = queue.states(client, first)[0]
+    assert failed["status"] == failed["stage"] == "failed"
+    assert failed["attempts"] == 3
+    assert failed["returncode"] is None
+    assert failed["error_category"] == "interrupted"
+    assert failed["next_attempt_at"] is None
+    assert failed["progress"] == 0.
+    assert queue.snapshot()["counts"] == {"failed": 1, "running": 1}
+    assert queue.submit(client, "text", {"text": "first"}, "stable")["job_id"] == first
+
+
+@pytest.mark.parametrize("status,attempts,category,returncode", [
+    ("running", 4, "interrupted", None),
+    ("queued", 3, "attempt_limit", 20),
+    ("queued", 4, "attempt_limit", 20),
+])
+def test_recovery_terminalizes_already_exhausted_rows(queue, store, status, attempts, category, returncode):
+    client = principal(store)
+    store.limits["job_attempts"] = 3
+    job_id = queue.submit(client, "text", {"text": "old"}, None)["job_id"]
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET status=?, attempts=?, returncode=20, "
+                   "error_category='dependency', next_attempt=? WHERE id=?",
+                   (status, attempts, time.time() + 1000, job_id))
+    queue = IngestQueue(store, queue.project, queue.env_file)
+    assert queue._claim() is None
+    state = queue.states(client, job_id)[0]
+    assert state["status"] == "failed"
+    assert state["attempts"] == attempts
+    assert state["next_attempt_at"] is None
+    assert state["error_category"] == category
+    assert state["returncode"] == returncode
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_owner_retry_after_interrupted_exhaustion(queue, store, revoked):
+    client = principal(store)
+    store.limits["job_attempts"] = 1
+    job_id = queue.submit(client, "text", {"text": "first"}, "stable")["job_id"]
+    assert queue._claim()["id"] == job_id
+    queue = IngestQueue(store, queue.project, queue.env_file)
+    assert queue._claim() is None
+    if revoked:
+        store.revoke(client.id)
+        with pytest.raises(AccessError) as rejected:
+            queue.retry(job_id)
+        assert rejected.value.status == 403
+        return
+    assert queue.retry(job_id)["job_id"] == job_id
+    state = queue.states(client, job_id)[0]
+    assert state["attempts"] == 0 and state["owner_retries"] == 1
+    assert state["error_category"] is None and state["returncode"] is None
+    queue._finish(queue._claim(), 0, True, None)
+    state = queue.states(client, job_id)[0]
+    assert state["status"] == "ok" and state["attempts"] == 1
+    assert queue.submit(client, "text", {"text": "first"}, "stable")["job_id"] == job_id
+
+
 def test_owner_retry_preserves_identity_and_caps_total_work(queue, store):
     client = principal(store)
     submitted = queue.submit(client, "text", {"text": "test"}, "stable")

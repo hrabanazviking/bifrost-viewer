@@ -56,8 +56,14 @@ The private queue has one file-locked supervisor; constructing another queue
 object does not reset an active worker. The owning serial supervisor recovers
 interrupted running jobs before claiming work. Inputs/configuration exits (21/22)
 fail without automatic replay. Dependency/timeout/unexpected failures have bounded
-automatic attempts. Progress is sanitized from the most recent 8 KiB of worker
-logs and must belong to the current claim; raw text/paths are never returned.
+automatic attempts. Each durable claim spends an attempt, including interruption
+before recording completion. An exhausted interrupted claim is marked `failed`
+with `error_category=interrupted` and a null returncode (worker exit and corpus
+outcome unknown). An already exhausted queued job, for example after a lower
+attempt limit, is marked `failed` with `error_category=attempt_limit` and its last
+recorded returncode. Neither is automatically claimed again. Progress is sanitized
+from the most recent 8 KiB of worker logs and must belong to the current claim;
+raw text/paths are never returned.
 
 An owner can deliberately retry a failed job after fixing its cause, at most
 owner_job_retries (default 3) times. Pending/global capacities and an admin retry

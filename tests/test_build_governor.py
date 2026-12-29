@@ -187,13 +187,36 @@ def _status(tmp_path, fp, **fields):
     return st
 
 
-def test_watchdog_kills_cpu_frozen_stage(watchdog_env):
+def test_watchdog_does_not_claim_unowned_cpu_frozen_stage(watchdog_env):
     now = time.time()
     st = _status(watchdog_env, "fpW", stage_since=now - 2000,
                  cpu_seconds=100.0, stage_cpu_start=95.0)
     out = viewer._watchdog_check(dict(st), "fpW")
+    assert out["running"] is True and out["stall_kills"] == 0
+    assert out["watchdog"] == "no owned process to kill"
+    assert viewer._read_build_status("fpW")["stall_kills"] == 0
+
+
+def test_watchdog_kills_and_reaps_owned_cpu_frozen_stage(watchdog_env):
+    from unittest.mock import Mock
+    import signal
+
+    proc = Mock()
+    proc.pid = 123
+    proc.poll.return_value = None
+    proc.wait.return_value = -signal.SIGKILL
+    viewer._build_proc.update(proc=proc, fp="fpW")
+    state = bg.load_state(viewer._governor_state_path())
+    bg.record_spawn(state, "fpW", time.time())
+    bg.save_state(viewer._governor_state_path(), state)
+    st = _status(watchdog_env, "fpW", pid=123, stage_since=time.time() - 2000,
+                 cpu_seconds=100.0, stage_cpu_start=95.0)
+    out = viewer._watchdog_check(dict(st), "fpW")
+    proc.kill.assert_called_once()
+    proc.wait.assert_called_once_with(timeout=5)
     assert out["running"] is False and out["stage"] == "stalled"
     assert out["stall_kills"] == 1
+    assert bg.load_state(viewer._governor_state_path())["attempts"] == 1
 
 
 def test_watchdog_spares_cpu_busy_stage(watchdog_env):

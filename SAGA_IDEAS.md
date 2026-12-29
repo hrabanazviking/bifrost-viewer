@@ -177,3 +177,20 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: clients
 4. In ingest/embedding_identity.py check_identity, distinguish model mismatch from dimension mismatch with stable typed diagnostic attributes; test both mismatch categories and unchanged human-facing message expectations.
 
 Limitations: Static source review only; no tests run or repository changes.
+
+## 2026-12-29
+
+Default branch `main` at [`596f1238a9ca`](https://github.com/hrabanazviking/bifrost-viewer/tree/596f1238a9ca0e67620e0f1095e73407ecb06304); active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: scripts/watch_inbox.py, ingest/diagnostics.py; static proposals only, not diagnosis of current outage..
+
+1. In scripts/watch_inbox.py InboxWorker._previous_record, prevent a legacy size/mtime-only signature from inheriting permanent-failure status for a replacement file without matching file identity; use two synthetic replacements with equal sizes/times.
+2. In InboxWorker.process, separate completion records for the original input signature from a changed input's retry records so an already-completed path does not suppress ingest of a newly modified stable file; fixture changed bytes after one child success.
+3. In InboxWorker.archive, use an exclusive, collision-checked destination reservation rather than assuming one UUID suffix is free; simulate a chosen suffix collision and ensure both original files survive.
+4. In InboxWorker._publish_health, expose last successful scan independently of running/backoff status; test a successful scan followed by a dependency backoff without refreshing successful timestamp.
+5. In InboxWorker.__init__, validate retry_max >= retry_base after parsing defaults/environment, rather than unintentionally making retries shorter than the minimum policy; verify three configurations.
+6. In read_urls, distinguish valid empty URL containers from malformed nonempty ones with a typed parser result that can report a meaningful remediation; use blank, mixed invalid and valid synthetic .urls files.
+7. In InboxWorker.scan, use an explicitly stable queue order based on observed age with deterministic ties so ongoing arrivals in the inbox cannot repeatedly starve a retained retry; fake clock and two folders.
+8. In ingest/diagnostics.py inspect_database, include elapsed stage durations alongside checks without logging corpus data so slow schema checks are diagnosable; stub a fake clock and verify counts remain identical.
+
+Limitations: Static source review only; no tests run or repository changes.

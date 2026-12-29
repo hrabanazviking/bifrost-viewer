@@ -823,7 +823,7 @@ def build_graph(fp: str, progress=None, pace=None, ckpt=None) -> dict:
 # The state machine now lives in a JSON file under .cache/, written by the
 # graph_builder.py subprocess and read by /api/graph/build-status.
 
-_build_proc_lock = threading.Lock()
+_build_proc_lock = threading.RLock()
 _build_proc: dict = {"proc": None, "fp": None, "started_at": None, "log_path": None}
 
 
@@ -844,6 +844,8 @@ def _governor_record_failure(fp: str, reason: str, key: str) -> None:
     slower retry after an escalating wait, park at the attempt bound."""
     try:
         state = bg.load_state(_governor_state_path())
+        if state.get("fp") != fp:
+            return  # never move an outcome into a newer fingerprint's ladder
         if bg.record_failure(state, fp, reason, time.time(), key):
             bg.save_state(_governor_state_path(), state)
             bg.audit(_governor_log_path(), "failure", fp=fp,
@@ -856,6 +858,8 @@ def _governor_record_failure(fp: str, reason: str, key: str) -> None:
 def _governor_record_success(fp: str) -> None:
     try:
         state = bg.load_state(_governor_state_path())
+        if state.get("fp") != fp:
+            return
         if bg.record_success(state, fp, time.time()):
             bg.save_state(_governor_state_path(), state)
             bg.audit(_governor_log_path(), "success", fp=fp)
@@ -887,8 +891,10 @@ def kick_off_build(force: bool = False) -> bool:
         return False
     with _build_proc_lock:
         current = _build_proc["proc"]
-        if current is not None and current.poll() is None:
-            return False
+        if current is not None:
+            _checked_build_status(_build_proc["fp"])
+            if current.poll() is None:
+                return False
         if not force and _graph_cache_valid(fp):
             return False
         # docs/bugs/0023: the build governor owns respawn policy now.
@@ -900,6 +906,10 @@ def kick_off_build(force: bool = False) -> bool:
         # display; the governor's persisted state is the authority, and
         # every decision lands in logs/build_governor.log.
         prev_status = _read_build_status(fp)
+        if prev_status.get("running"):
+            # A legacy/unowned status must not allow a same-fingerprint duplicate.
+            # Durable startup recovery across different fingerprints is deferred.
+            return False
         stall_kills = int(prev_status.get("stall_kills") or 0)
         gstate = bg.load_state(_governor_state_path())
         gchanged = bg.observe_fingerprint(gstate, fp, time.time())
@@ -985,29 +995,37 @@ def _graph_cache_valid(fp: str) -> bool:
 
 
 def _checked_build_status(fp: str) -> dict:
-    status = _read_build_status(fp)
     with _build_proc_lock:
+        status = _read_build_status(fp)
         proc = _build_proc["proc"]
-        owned = _build_proc["fp"] == fp
-        if status.get("running") and (proc is None or (owned and proc.poll() is not None)):
-            status.update(running=False, stage="failed", error="builder stopped before completion")
-            atomic_json(_build_status_path(fp), status)
-    # docs/bugs/0023: outcomes feed the governor ladder (deduped there by
-    # build start, so repeated polls never double-count a failure).
-    if status.get("stage") == "failed" and not status.get("running"):
-        _governor_record_failure(fp, str(status.get("error") or "build failed"),
-                                 key=f"failed:{status.get('started_at')}")
-    elif status.get("stage") == "done":
-        _governor_record_success(fp)
-    return _watchdog_check(status, fp)
+        owned = (proc is not None and _build_proc["fp"] == fp
+                 and status.get("fingerprint") == fp
+                 and status.get("pid") == proc.pid)
+        # A disk record is not authority to account an unowned process.
+        if owned:
+            rc = proc.poll()
+            if status.get("running") and rc is not None:
+                status.update(running=False, stage="failed",
+                              error="builder stopped before completion")
+                atomic_json(_build_status_path(fp), status)
+            if rc is not None:
+                if status.get("stage") == "failed" and not status.get("running"):
+                    _governor_record_failure(fp, str(status.get("error") or "build failed"),
+                                             key=f"failed:{status.get('started_at')}")
+                elif status.get("stage") == "done" and rc == 0:
+                    _governor_record_success(fp)
+        return _watchdog_check(status, fp)
 
 
 def _maintenance_tick() -> None:
-    _check_entity_layout()
-    fp = fingerprint()
+    # Reconcile the process we own before consulting a newer corpus fingerprint.
     with _build_proc_lock:
         proc = _build_proc["proc"]
         running_fp = _build_proc.get("fp")
+        if proc is not None and running_fp is not None:
+            _checked_build_status(running_fp)
+    _check_entity_layout()
+    fp = fingerprint()
     if proc is not None and proc.poll() is None and running_fp != fp:
         # docs/bugs/0023: a running build is NO LONGER terminated when the
         # corpus moves under it (the old terminate-and-restart is what
@@ -1227,10 +1245,9 @@ def _watchdog_check(st: dict, fp: str) -> dict:
     graph_builder.py rewrites it every ~20 s even mid-stage, so a file
     older than BUILD_STALL_AFTER_SEC means the process is dead or wedged
     whole. Tier 2 (0021): a live builder whose current stage has run
-    longer than BUILD_STAGE_CEILING_SEC is wedged in that stage. Either
-    kill is counted in the status file's stall_kills; kick_off_build's
-    loop guard stops automatic respawn at BUILD_MAX_STALL_KILLS, so a
-    kill-respawn loop can never run away again."""
+    longer than BUILD_STAGE_CEILING_SEC is a stall candidate. A stall is
+    not a recorded kill unless the matching owned child is signalled and
+    reaped. Durable attempt identity and restart recovery are separate."""
     if not st.get("running"):
         return st
     status_file = _build_status_path(fp)
@@ -1269,28 +1286,41 @@ def _watchdog_check(st: dict, fp: str) -> dict:
                       "— wedged (docs/bugs/0023)")
     if reason is None:
         return st
-    # Stalled. Kill the subprocess (if any) and mark accordingly.
+    # Only the currently owned live Popen may be signalled.  Re-read its
+    # status under the same lock as spawn; an old status/heartbeat is not
+    # proof that a replacement process is stalled.
+    import signal
     with _build_proc_lock:
         p = _build_proc["proc"]
-        if p is not None and p.poll() is None and _build_proc["fp"] == fp:
-            try:
-                p.kill()
-                log.warning("graph_builder stalled (%s) — killed pid=%s",
-                            reason, p.pid)
-            except Exception as e:
-                log.warning("failed to kill stalled graph_builder: %s", e)
-    st["running"] = False
-    st["stage"] = "stalled"
-    st["stall_kills"] = int(st.get("stall_kills") or 0) + 1
-    st["error"] = reason + "; subprocess killed"
-    # Persist the stall to the status file so subsequent reads agree
-    try:
+        latest = _read_build_status(fp)
+        if (p is None or p.poll() is not None or _build_proc["fp"] != fp
+                or st.get("pid") != p.pid or latest.get("pid") != p.pid
+                or latest.get("fingerprint") != fp):
+            return {**st, "watchdog": "no owned process to kill"}
+        if (not latest.get("running")
+                or latest.get("started_at") != st.get("started_at")
+                or latest.get("stage") != st.get("stage")
+                or latest.get("heartbeat_at") != st.get("heartbeat_at")
+                or latest.get("stage_since") != st.get("stage_since")
+                or latest.get("cpu_seconds") != st.get("cpu_seconds")
+                or latest.get("yielding") != st.get("yielding")):
+            return {**latest, "watchdog": "status changed; no kill"}
+        try:
+            p.kill()
+            rc = p.wait(timeout=5)
+        except Exception as exc:
+            log.warning("failed to confirm stalled builder exit: %s", exc)
+            return {**latest, "watchdog": "termination unconfirmed; no kill recorded"}
+        if rc != -signal.SIGKILL:
+            return {**latest, "watchdog": "no owned process to kill"}
+        # wait() confirmed the owned child was reaped with SIGKILL.
+        st = {**latest, "running": False, "stage": "stalled",
+              "stall_kills": int(latest.get("stall_kills") or 0) + 1,
+              "error": reason + "; subprocess killed and reaped"}
         atomic_json(status_file, st)
-    except Exception:
-        pass
-    _governor_record_failure(fp, f"stall-kill: {reason}",
-                             key=f"stall:{st.get('started_at')}")
-    return st
+        _governor_record_failure(fp, f"stall-kill: {reason}",
+                                 key=f"stall:{st.get('started_at')}")
+        return st
 
 
 @app.get("/api/graph/build-status")

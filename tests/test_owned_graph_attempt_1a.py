@@ -68,5 +68,5 @@ def test_owned_attempt_reconciliation():
     tree = ast.parse(source)
     body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in body} == names
-    results = run(compile(ast.Module(body=body,type_ignores=[]),"viewer.py","exec"))
+    results = run(ast.Module(body=body,type_ignores=[]))
     assert all(value == "PASS" for value in results.values()), results

@@ -31,6 +31,7 @@ sys.path.insert(0, str(PROJECT))
 # governor's pace profile as BIFROST_BUILD_* env; a standalone run derives
 # the gentle attempt-0 profile locally. An operator-set variable wins.
 import build_governor as _bg  # noqa: E402
+import graph_attempts as _ga  # noqa: E402
 
 
 def _apply_thread_profile() -> int:
@@ -101,6 +102,16 @@ def write_status(fp: str, **fields) -> None:
                 existing = {}
         if not isinstance(existing, dict):
             existing = {}
+        ident = os.environ.get("BIFROST_BUILD_ATTEMPT_ID")
+        if ident and not fp.startswith("entity_"):
+            # Only this reserved child may update its attempt status.
+            if existing.get("attempt_id") != ident or existing.get("schema_version") != _ga.SCHEMA:
+                raise RuntimeError("graph attempt reservation changed or missing")
+            identity = _ga.birth(os.getpid())
+            if not identity:
+                raise RuntimeError("graph process birth unavailable")
+            fields.update(schema_version=_ga.SCHEMA, attempt_id=ident,
+                          fingerprint=fp, pid=os.getpid(), pid_birth=identity)
         existing.update(fields)
         atomic_json(p, existing)
 

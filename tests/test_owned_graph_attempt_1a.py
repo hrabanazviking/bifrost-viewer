@@ -225,3 +225,41 @@ def test_child_status_rejects_another_attempt():
         except RuntimeError:pass
         else:raise AssertionError("unowned status write accepted")
     assert len(writes)==1
+
+
+def test_pidfd_ctypes_fallback_reaps(monkeypatch):
+    # Force the ctypes road even on interpreters that offer pidfd helpers:
+    # the fallback itself must reap, not merely exist. (The deployed venv,
+    # uv CPython 3.13.13, has neither helper, so this is its only road.)
+    import os as _os
+    monkeypatch.delattr(_os, "pidfd_open", raising=False)
+    monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+    s = state()
+    ident = ga.reserve(s, "old")
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        ga.bind(s, ident, p.pid, ga.birth(p.pid))
+        status = {**s["active_attempt"], "schema_version": ga.SCHEMA}
+        assert ga.kill_owned(p, s["active_attempt"], status) == "reaped"
+        assert p.returncode == -signal.SIGKILL
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_pidfd_unavailable_fails_closed(monkeypatch):
+    # No pidfd at all -> no kill and no kill receipt; the child is left alone.
+    monkeypatch.setattr(ga, "_pidfd_open", Mock(side_effect=OSError("no pidfd")))
+    s = state()
+    ident = ga.reserve(s, "old")
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        ga.bind(s, ident, p.pid, ga.birth(p.pid))
+        status = {**s["active_attempt"], "schema_version": ga.SCHEMA}
+        assert ga.kill_owned(p, s["active_attempt"], status) == "termination unconfirmed; no kill recorded"
+        assert p.poll() is None
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()

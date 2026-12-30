@@ -9,6 +9,46 @@ from pathlib import Path
 
 SCHEMA = 1
 
+# pidfd handles (Linux >= 5.3). The deployed interpreter (uv CPython 3.13.13)
+# lacks os.pidfd_open / signal.pidfd_send_signal, so fall back to the raw
+# syscalls via ctypes. Without a pidfd there is no safe reap, by design:
+# callers treat any failure here as "termination unconfirmed".
+_PIDFD_SYSCALLS = {"x86_64": (434, 424), "aarch64": (434, 424), "arm64": (434, 424)}
+
+
+def _pidfd_numbers():
+    import platform
+    numbers = _PIDFD_SYSCALLS.get(platform.machine())
+    if numbers is None:
+        raise OSError("pidfd syscalls unavailable on this platform")
+    return numbers
+
+
+def _pidfd_open(pid):
+    fn = getattr(os, "pidfd_open", None)
+    if fn is not None:
+        return fn(pid)
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    fd = libc.syscall(_pidfd_numbers()[0], int(pid), 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return int(fd)
+
+
+def _pidfd_send_signal(fd, sig):
+    fn = getattr(signal, "pidfd_send_signal", None)
+    if fn is not None:
+        return fn(fd, sig)
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if libc.syscall(_pidfd_numbers()[1], int(fd), int(sig), None, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
 
 def token():
     return uuid.uuid4().hex
@@ -129,11 +169,11 @@ def kill_owned(proc, active, status, timeout=5):
             or birth(proc.pid) != active["pid_birth"]):
         return "no owned process to kill"
     try:
-        fd = os.pidfd_open(proc.pid)
+        fd = _pidfd_open(proc.pid)
         try:
             if proc.poll() is not None or birth(proc.pid) != active["pid_birth"]:
                 return "no owned process to kill"
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            _pidfd_send_signal(fd, signal.SIGKILL)
             rc = proc.wait(timeout=timeout)
         finally:
             os.close(fd)

@@ -138,6 +138,15 @@ def test_viewer_ownership_contract():
     assert out["stall_kills"] == 3 and s["attempts"] == 1
     assert len(s["terminal_receipts"]) == 1
     e,p,w,s,st=viewer_fixture(source)
+    e["_build_proc"]["ownership_fault"]="bind failed"
+    with patch.object(ga,"kill_owned") as kill:
+        out=e["_checked_build_status"]("old")
+        kill.assert_not_called()
+    assert not w and "birth bind/persist failed" in out["watchdog"]
+    p.poll.return_value=0
+    out=e["_checked_build_status"]("old")
+    assert not w and "birth bind/persist failed" in out["watchdog"]
+    e,p,w,s,st=viewer_fixture(source)
     p.poll.return_value=0
     st["schema_version"]=99
     out=e["_checked_build_status"]("old")
@@ -189,6 +198,24 @@ def test_spawn_reservation_precedes_popen():
     with patch.object(subprocess,"Popen",side_effect=popen),patch.object(ga,"birth",return_value="test-birth"):
         assert e["kick_off_build"]()
     assert saved[-1]["active_attempt"]["pid_birth"]=="test-birth"
+    # Birth-bind fault preserves the reservation and does not masquerade as a stall.
+    e["_build_proc"]={"proc":None,"fp":None}
+    s.clear();s.update(state())
+    with patch.object(subprocess,"Popen",side_effect=popen),patch.object(ga,"birth",return_value=None):
+        assert e["kick_off_build"]() is False
+    assert e["_build_proc"]["ownership_fault"]
+    assert saved[-1]["active_attempt"]["pid"] is None
+    assert not s["terminal_receipts"]
+    assert e["log"].warning.called
+    # A corrupt read after reconciliation must park cleanly without spawning.
+    e["_build_proc"]={"proc":None,"fp":None}
+    def bad_read():
+        raise ValueError("invalid attempt schema")
+    e["_attempt_state"]=bad_read
+    with patch.object(subprocess,"Popen") as spawn:
+        assert e["kick_off_build"]() is False
+        spawn.assert_not_called()
+    e["_attempt_state"]=lambda:s
     # If durable reservation cannot be written, there must be no Popen call.
     e["_build_proc"]={"proc":None,"fp":None}
     s.clear();s.update(state())
@@ -225,3 +252,61 @@ def test_child_status_rejects_another_attempt():
         except RuntimeError:pass
         else:raise AssertionError("unowned status write accepted")
     assert len(writes)==1
+
+def test_libc_pidfd_without_python_wrappers():
+    import os
+    from unittest.mock import patch
+    # Run the same real child test with both Python wrappers absent.
+    with patch.object(os, "pidfd_open", None, create=True), patch.object(signal, "pidfd_send_signal", None, create=True):
+        test_kernel_identity_and_actual_reap()
+
+
+def test_unavailable_pidfd_pair_is_fail_closed():
+    import ctypes
+    import os
+    from unittest.mock import patch
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        s = state()
+        ident = ga.reserve(s, "old")
+        ga.bind(s, ident, p.pid, ga.birth(p.pid))
+        status = {**s["active_attempt"], "schema_version": ga.SCHEMA}
+        with patch.object(os, "pidfd_open", None, create=True), patch.object(signal, "pidfd_send_signal", None, create=True), patch.object(ctypes, "CDLL", return_value=object()):
+            assert ga.kill_owned(p, s["active_attempt"], status) == "termination unconfirmed; no kill recorded"
+        assert p.poll() is None
+    finally:
+        p.kill()
+        p.wait()
+
+def test_libc_send_errno_closes_fd_without_reap():
+    import ctypes
+    import errno
+    import os
+    from unittest.mock import patch
+    # Real harmless descriptor; mocked libc deliberately refuses the signal.
+    fd = os.open("/dev/null", os.O_RDONLY)
+    libc = types.SimpleNamespace(pidfd_open=Mock(return_value=fd),
+                                 pidfd_send_signal=Mock(return_value=-1))
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        s = state()
+        ident = ga.reserve(s, "old")
+        ga.bind(s, ident, p.pid, ga.birth(p.pid))
+        status = {**s["active_attempt"], "schema_version": ga.SCHEMA}
+        with patch.object(os, "pidfd_open", None, create=True), patch.object(signal, "pidfd_send_signal", None, create=True), patch.object(ctypes,"CDLL",return_value=libc), patch.object(ctypes,"get_errno",return_value=errno.EPERM):
+            assert ga.kill_owned(p, s["active_attempt"], status) == "termination unconfirmed; no kill recorded"
+        libc.pidfd_open.assert_called_once_with(p.pid,0)
+        libc.pidfd_send_signal.assert_called_once_with(fd,signal.SIGKILL,None,0)
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+            fd = None
+        else:
+            raise AssertionError("pidfd was leaked")
+        assert p.poll() is None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        p.kill()
+        p.wait()

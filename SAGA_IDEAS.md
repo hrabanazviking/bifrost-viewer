@@ -194,3 +194,44 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: scripts
 8. In ingest/diagnostics.py inspect_database, include elapsed stage durations alongside checks without logging corpus data so slow schema checks are diagnosable; stub a fake clock and verify counts remain identical.
 
 Limitations: Static source review only; no tests run or repository changes.
+
+
+## 2026-12-30
+
+Default branch `main` at [`ea3e74d0c51a`](https://github.com/hrabanazviking/bifrost-viewer/tree/ea3e74d0c51a0fed78bb896602d7d19697f5fed7); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: ingest/diagnostics.py, ingest/embedding_identity.py; cumulative ledger; second sample: clients/bifrost_client.py
+
+1. **ingest/diagnostics.py inspect_database** — Count NULL chunk_index explicitly rather than relying on min/max and distinct count only
+   - Payoff: Provides direct diagnosis of index omissions
+   - Check: Disposable schema with one NULL, ordinary contiguous rows, and duplicate indexes.
+2. **ingest/diagnostics.py inspect_database** — Distinguish zero embeddings from nonzero magnitudes below a documented warning threshold in separate counters
+   - Payoff: Makes unusually weak embeddings visible without treating them as exact zero
+   - Check: Synthetic normal, tiny nonzero and zero vectors.
+3. **ingest/diagnostics.py inspect_database** — Add explicit corpus snapshot identity or transaction time to results
+   - Payoff: Enables meaningful comparisons of two read-only diagnostic reports
+   - Check: Mock clock and repeated checks with independently distinguishable snapshot IDs.
+4. **ingest/embedding_identity.py check_identity** — Validate exact positive integral dimensions before comparison, rather than coercing arbitrary fractional values with int()
+   - Payoff: Prevents truncation equating malformed metadata
+   - Check: Pass 768 against 768.9, zero and a matching integer.
+5. **ingest/embedding_identity.py ensure_embedding_identity** — Make first identity insertion serialize with a schema-level singleton constraint or transaction guard
+   - Payoff: Prevents concurrent first writers from creating competing corpus identities
+   - Check: Disposable DB two concurrent first-ingest transactions with different model IDs.
+6. **ingest/embedding_identity.py fetch_identity** — Detect multiple inconsistent identity rows as an explicit corruption state instead of silently accepting the most recent
+   - Payoff: Avoids concealing a mixed historical identity
+   - Check: Fixture two incompatible rows versus identical recorded identity history.
+7. **ingest/embedding_identity.py ensure_embedding_identity** — Reject missing dimension for newly recorded identity with typed validation before DDL/INSERT
+   - Payoff: Prevents generic DB errors from obscuring invalid input
+   - Check: Fake cursor verifies zero DB calls on invalid dimension.
+8. **ingest/embedding_identity.py ensure_embedding_identity** — Document whether source must be a known provenance label and surface unknown source distinctly rather than rewriting it
+   - Payoff: Preserves historical interpretation
+   - Check: Check synthetic old unknown source and newly recorded canonical source.
+9. **clients/bifrost_client.py BifrostClient._exchange** — Normalize response-header names while retaining duplicate Retry-After header ambiguity explicitly instead of using last header silently
+   - Payoff: Keeps retry decisions deterministic when a proxy repeats advisory headers
+   - Check: Stub repeated identical and conflicting values.
+10. **clients/bifrost_client.py BifrostClient.chunk** — Require an exact positive integer passage ID at method boundary rather than accepting bool or nonintegral floats
+   - Payoff: Avoids nonsensical route paths before transport
+   - Check: Mock exchange with 1, true and 1.5; only canonical integer sends.
+
+Coverage note: Static source review only; no executions or writes. Ten distinct new proposals; sampled, not exhaustive.
+

@@ -177,6 +177,7 @@ def watchdog_env(monkeypatch, tmp_path):
     monkeypatch.setattr(viewer, "LOG_DIR", tmp_path)
     monkeypatch.setattr(viewer, "_build_proc",
                         {"proc": None, "fp": None, "started_at": None, "log_path": None})
+    monkeypatch.setattr(viewer, "_graph_owner_lease", lambda: True)
     return tmp_path
 
 
@@ -205,15 +206,20 @@ def test_watchdog_kills_and_reaps_owned_cpu_frozen_stage(watchdog_env):
     proc.pid = 123
     proc.poll.return_value = None
     proc.wait.return_value = -signal.SIGKILL
-    viewer._build_proc.update(proc=proc, fp="fpW")
-    state = bg.load_state(viewer._governor_state_path())
+    from unittest.mock import patch
+    state = viewer._attempt_state()
+    ident = viewer.ga.reserve(state, "fpW")
+    viewer.ga.bind(state, ident, 123, "test-birth")
+    viewer._build_proc.update(proc=proc, fp="fpW", attempt_id=ident)
     bg.record_spawn(state, "fpW", time.time())
-    bg.save_state(viewer._governor_state_path(), state)
-    st = _status(watchdog_env, "fpW", pid=123, stage_since=time.time() - 2000,
+    viewer._save_attempt_state(state)
+    proc.returncode = -signal.SIGKILL
+    st = _status(watchdog_env, "fpW", schema_version=viewer.ga.SCHEMA,
+                 attempt_id=ident, pid_birth="test-birth", pid=123, stage_since=time.time() - 2000,
                  cpu_seconds=100.0, stage_cpu_start=95.0)
-    out = viewer._watchdog_check(dict(st), "fpW")
-    proc.kill.assert_called_once()
-    proc.wait.assert_called_once_with(timeout=5)
+    with patch.object(viewer.ga, "kill_owned", return_value="reaped") as kill:
+        out = viewer._watchdog_check(dict(st), "fpW")
+    kill.assert_called_once()
     assert out["running"] is False and out["stage"] == "stalled"
     assert out["stall_kills"] == 1
     assert bg.load_state(viewer._governor_state_path())["attempts"] == 1
@@ -243,6 +249,8 @@ def test_kick_off_refused_when_parked(monkeypatch, tmp_path):
     monkeypatch.setattr(viewer, "LOG_DIR", tmp_path)
     monkeypatch.setattr(viewer, "fingerprint", lambda: "fpP")
     monkeypatch.setattr(viewer, "_build_proc", {"proc": None, "fp": None})
+    monkeypatch.setattr(viewer, "_graph_owner_lease", lambda: True)
+    monkeypatch.setattr(viewer.ga, "birth", lambda pid: "test-birth")
     monkeypatch.setattr(viewer, "_cache_validity", {})
     st = bg.load_state(viewer._governor_state_path())
     bg.observe_fingerprint(st, "fpP", time.time())

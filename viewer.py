@@ -998,7 +998,13 @@ def kick_off_build(force: bool = False) -> bool:
         _build_proc.update({"proc": proc, "fp": fp, "attempt_id": ident, "started_at": time.time(),
                             "log_path": str(log_path), "retry_after": time.time() + BUILD_RETRY_DELAY})
         log.info("spawned graph_builder pid=%s fp=%s", proc.pid, fp)
-        ga.bind(gstate, ident, proc.pid, ga.birth(proc.pid))
+        try:
+            ga.bind(gstate, ident, proc.pid, ga.birth(proc.pid))
+        except Exception as exc:
+            # The reservation is already durable and the reserved child's
+            # own status carries its birth; _checked_build_status adopts it.
+            # Never strand a spawned child over a bind read failure.
+            log.warning("graph attempt bind deferred (%s): %s", ident, exc)
         _save_attempt_state(gstate)
         bg.audit(_governor_log_path(), "spawn", fp=fp, pid=proc.pid,
                  attempt=profile["attempt"], threads=profile["threads"],
@@ -1051,6 +1057,17 @@ def _checked_build_status(fp: str) -> dict:
         ident = _build_proc.get("attempt_id")
         if ident in state["terminal_receipts"]:
             return status
+        if (active and active.get("attempt_id") == ident
+                and active.get("pid_birth") is None
+                and status.get("attempt_id") == ident
+                and status.get("fingerprint") == fp
+                and status.get("pid") == proc.pid
+                and isinstance(status.get("pid_birth"), str) and status.get("pid_birth")):
+            # Bind was deferred at spawn. Only the reserved child may write
+            # this status (graph_builder enforces the reservation), and the
+            # pid is our own live Popen handle: adopt its reported birth.
+            active.update(pid=proc.pid, pid_birth=status["pid_birth"])
+            _save_attempt_state(state)
         if not active or active.get("attempt_id") != ident:
             return {**status, "watchdog": "uncertain ownership; parked"}
         rc = proc.poll()

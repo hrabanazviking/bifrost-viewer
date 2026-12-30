@@ -373,6 +373,7 @@ async def lifespan(app: FastAPI):
         _skein_recover()
     except Exception as e:
         log.warning("skein build recovery deferred at startup: %s", e)
+    _reconcile_graph_startup()
     maintenance = asyncio.create_task(_maintenance_loop())
     try:
         yield
@@ -823,7 +824,10 @@ def build_graph(fp: str, progress=None, pace=None, ckpt=None) -> dict:
 # The state machine now lives in a JSON file under .cache/, written by the
 # graph_builder.py subprocess and read by /api/graph/build-status.
 
+import graph_attempts as ga
+
 _build_proc_lock = threading.RLock()
+_graph_lease = None
 _build_proc: dict = {"proc": None, "fp": None, "started_at": None, "log_path": None}
 
 
@@ -839,32 +843,59 @@ def _governor_log_path() -> Path:
     return LOG_DIR / "build_governor.log"
 
 
-def _governor_record_failure(fp: str, reason: str, key: str) -> None:
-    """Feed one build failure into the adaptive ladder (docs/bugs/0023):
-    slower retry after an escalating wait, park at the attempt bound."""
+def _graph_owner_lease() -> bool:
+    """One viewer owns graph-attempt state for its lifetime."""
+    global _graph_lease
+    if _graph_lease is not None:
+        return True
+    import fcntl
     try:
-        state = bg.load_state(_governor_state_path())
-        if state.get("fp") != fp:
-            return  # never move an outcome into a newer fingerprint's ladder
-        if bg.record_failure(state, fp, reason, time.time(), key):
-            bg.save_state(_governor_state_path(), state)
-            bg.audit(_governor_log_path(), "failure", fp=fp,
-                     attempts=state["attempts"], parked=state["parked"],
-                     next_retry_at=state["next_retry_at"], reason=reason)
-    except Exception:
-        pass
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        stream = (CACHE_DIR / "graph_owner.lock").open("a")
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            stream.close()
+            raise
+        _graph_lease = stream
+        return True
+    except OSError as exc:
+        log.warning("graph ownership unavailable: %s", exc)
+        return False
 
 
-def _governor_record_success(fp: str) -> None:
-    try:
-        state = bg.load_state(_governor_state_path())
-        if state.get("fp") != fp:
-            return
-        if bg.record_success(state, fp, time.time()):
-            bg.save_state(_governor_state_path(), state)
-            bg.audit(_governor_log_path(), "success", fp=fp)
-    except Exception:
-        pass
+def _attempt_state():
+    return ga.read_state(_governor_state_path(), bg.default_state)
+
+
+def _save_attempt_state(state):
+    # Do not use bg.save_state: the latter swallows write errors.
+    atomic_json(_governor_state_path(), state)
+
+
+def _reconcile_graph_startup() -> bool:
+    """No adoption after crash: park a retained attempt or legacy live status."""
+    with _build_proc_lock:
+        if not _graph_owner_lease():
+            return False
+        try:
+            state = _attempt_state()
+            statuses = [orjson.loads(p.read_bytes()) for p in CACHE_DIR.glob("build_status_*.json")
+                        if not p.name.startswith("build_status_entity_")]
+            reason = ga.park_reason(state, statuses)
+            if reason:
+                log.warning("graph admission parked: %s", reason)
+            return reason is None
+        except Exception as exc:
+            log.warning("graph admission parked: %s", exc)
+            return False
+
+
+def _record_graph_terminal(fp, outcome, rc):
+    state = _attempt_state()
+    ident = _build_proc.get("attempt_id")
+    if ga.receipt(state, ident, fp, outcome, rc, time.time(), bg):
+        _save_attempt_state(state)
 
 
 def _read_build_status(fp: str) -> dict:
@@ -874,7 +905,11 @@ def _read_build_status(fp: str) -> dict:
         payload = orjson.loads(_build_status_path(fp).read_bytes())
         if not isinstance(payload, dict):
             raise ValueError("status must be an object")
-        return {**default, **payload}
+        result = {**default, **payload}
+        if "schema_version" in payload and (type(payload["schema_version"]) is not int
+                                             or payload["schema_version"] != ga.SCHEMA):
+            return {**result, "stage": "uncertain", "error": "unknown graph status schema"}
+        return result
     except FileNotFoundError:
         return default
     except Exception as exc:
@@ -895,6 +930,8 @@ def kick_off_build(force: bool = False) -> bool:
             _checked_build_status(_build_proc["fp"])
             if current.poll() is None:
                 return False
+        if not _reconcile_graph_startup():
+            return False
         if not force and _graph_cache_valid(fp):
             return False
         # docs/bugs/0023: the build governor owns respawn policy now.
@@ -911,7 +948,7 @@ def kick_off_build(force: bool = False) -> bool:
             # Durable startup recovery across different fingerprints is deferred.
             return False
         stall_kills = int(prev_status.get("stall_kills") or 0)
-        gstate = bg.load_state(_governor_state_path())
+        gstate = _attempt_state()
         gchanged = bg.observe_fingerprint(gstate, fp, time.time())
         allowed, greason, attempt = bg.decision(gstate, fp, time.time(), force=force)
         if force:
@@ -924,13 +961,17 @@ def kick_off_build(force: bool = False) -> bool:
             bg.audit(_governor_log_path(), "decision", fp=fp, reason=greason,
                      attempt=attempt)
         if gchanged:
-            bg.save_state(_governor_state_path(), gstate)
+            _save_attempt_state(gstate)
         if not allowed:
             log.info("graph build deferred by governor (%s): fp=%s", greason, fp)
             return False
         profile = bg.pace_profile(attempt, bg.sample_resources())
         log_path = LOG_DIR / f"graph_build_{time.time_ns()}.log"
+        ident = ga.reserve(gstate, fp)
+        bg.record_spawn(gstate, fp, time.time())
+        _save_attempt_state(gstate)  # durable reservation before Popen
         atomic_json(_build_status_path(fp), {
+            "schema_version": ga.SCHEMA, "attempt_id": ident,
             "running": True, "stage": "queued", "progress": 0.0, "fingerprint": fp,
             "started_at": datetime.datetime.now().isoformat(), "error": None,
             "stall_kills": stall_kills,
@@ -938,6 +979,7 @@ def kick_off_build(force: bool = False) -> bool:
             "nice": profile["nice"],
         })
         build_env = {**os.environ,
+                     "BIFROST_BUILD_ATTEMPT_ID": ident,
                      "BIFROST_BUILD_ATTEMPT": str(profile["attempt"]),
                      "BIFROST_BUILD_THREADS": str(profile["threads"]),
                      "BIFROST_BUILD_NICE": str(profile["nice"])}
@@ -947,13 +989,17 @@ def kick_off_build(force: bool = False) -> bool:
                                         cwd=PROJECT, stdout=stream, stderr=subprocess.STDOUT,
                                         env=build_env)
         except Exception as exc:
-            atomic_json(_build_status_path(fp), {"running": False, "stage": "failed", "error": str(exc)})
+            atomic_json(_build_status_path(fp), {"schema_version": ga.SCHEMA, "attempt_id": ident,
+                                                 "fingerprint": fp, "running": False,
+                                                 "stage": "failed", "error": str(exc)})
+            ga.receipt(gstate, ident, fp, "failed", None, time.time(), bg)
+            _save_attempt_state(gstate)
             raise
-        _build_proc.update({"proc": proc, "fp": fp, "started_at": time.time(),
+        _build_proc.update({"proc": proc, "fp": fp, "attempt_id": ident, "started_at": time.time(),
                             "log_path": str(log_path), "retry_after": time.time() + BUILD_RETRY_DELAY})
         log.info("spawned graph_builder pid=%s fp=%s", proc.pid, fp)
-        bg.record_spawn(gstate, fp, time.time())
-        bg.save_state(_governor_state_path(), gstate)
+        ga.bind(gstate, ident, proc.pid, ga.birth(proc.pid))
+        _save_attempt_state(gstate)
         bg.audit(_governor_log_path(), "spawn", fp=fp, pid=proc.pid,
                  attempt=profile["attempt"], threads=profile["threads"],
                  nice=profile["nice"], reason=greason)
@@ -998,22 +1044,32 @@ def _checked_build_status(fp: str) -> dict:
     with _build_proc_lock:
         status = _read_build_status(fp)
         proc = _build_proc["proc"]
-        owned = (proc is not None and _build_proc["fp"] == fp
-                 and status.get("fingerprint") == fp
-                 and status.get("pid") == proc.pid)
-        # A disk record is not authority to account an unowned process.
-        if owned:
-            rc = proc.poll()
-            if status.get("running") and rc is not None:
+        if proc is None or _build_proc["fp"] != fp:
+            return _watchdog_check(status, fp)
+        state = _attempt_state()
+        active = state.get("active_attempt")
+        ident = _build_proc.get("attempt_id")
+        if ident in state["terminal_receipts"]:
+            return status
+        if not active or active.get("attempt_id") != ident:
+            return {**status, "watchdog": "uncertain ownership; parked"}
+        rc = proc.poll()
+        if rc is not None:
+            # Popen has reaped the child. Unknown schema can never prove success.
+            if not ga.matches(status, active):
+                _record_graph_terminal(fp, "uncertain", rc)
+                return {**status, "watchdog": "uncertain terminal status; parked"}
+            import signal
+            outcome = ("done" if rc == 0 and status.get("stage") == "done"
+                       and not status.get("running") else
+                       "stalled" if rc == -signal.SIGKILL and status.get("stage") == "stalled"
+                       and not status.get("running") else "failed")
+            if outcome == "failed":
                 status.update(running=False, stage="failed",
-                              error="builder stopped before completion")
+                              error=status.get("error") or "builder stopped before completion")
                 atomic_json(_build_status_path(fp), status)
-            if rc is not None:
-                if status.get("stage") == "failed" and not status.get("running"):
-                    _governor_record_failure(fp, str(status.get("error") or "build failed"),
-                                             key=f"failed:{status.get('started_at')}")
-                elif status.get("stage") == "done" and rc == 0:
-                    _governor_record_success(fp)
+            _record_graph_terminal(fp, outcome, rc)
+            return status
         return _watchdog_check(status, fp)
 
 
@@ -1027,26 +1083,13 @@ def _maintenance_tick() -> None:
     _check_entity_layout()
     fp = fingerprint()
     if proc is not None and proc.poll() is None and running_fp != fp:
-        # docs/bugs/0023: a running build is NO LONGER terminated when the
-        # corpus moves under it (the old terminate-and-restart is what
-        # kept builds starting over all afternoon on 2026-12-26). The
-        # running build publishes the graph for the fingerprint it was
-        # built from -- finished work is never thrown away -- and the
-        # governor's debounce starts ONE build for the newest fingerprint
-        # once the ingest burst settles. Noted once per new fingerprint.
-        try:
-            state = bg.load_state(_governor_state_path())
-            if state.get("noted_supersede_fp") != fp:
-                state["noted_supersede_fp"] = fp
-                bg.save_state(_governor_state_path(), state)
+        with _build_proc_lock:
+            if _build_proc.get("noted_supersede_fp") != fp:
+                _build_proc["noted_supersede_fp"] = fp
                 bg.audit(_governor_log_path(), "superseded-noted",
                          running_fp=running_fp, current_fp=fp)
-        except Exception:
-            pass
     _checked_build_status(fp)
-    if _graph_cache_valid(fp):
-        _governor_record_success(fp)
-    elif time.time() >= _build_proc.get("retry_after", 0):
+    if not _graph_cache_valid(fp) and time.time() >= _build_proc.get("retry_after", 0):
         kick_off_build()
 
 
@@ -1286,40 +1329,28 @@ def _watchdog_check(st: dict, fp: str) -> dict:
                       "— wedged (docs/bugs/0023)")
     if reason is None:
         return st
-    # Only the currently owned live Popen may be signalled.  Re-read its
-    # status under the same lock as spawn; an old status/heartbeat is not
-    # proof that a replacement process is stalled.
-    import signal
+    # A fresh snapshot must still describe the exact owned attempt.
     with _build_proc_lock:
         p = _build_proc["proc"]
         latest = _read_build_status(fp)
-        if (p is None or p.poll() is not None or _build_proc["fp"] != fp
-                or st.get("pid") != p.pid or latest.get("pid") != p.pid
-                or latest.get("fingerprint") != fp):
+        state = _attempt_state()
+        active = state.get("active_attempt")
+        if (not active or active.get("attempt_id") != _build_proc.get("attempt_id")
+                or _build_proc.get("fp") != fp
+                or not ga.matches(st, active) or not ga.matches(latest, active)):
             return {**st, "watchdog": "no owned process to kill"}
-        if (not latest.get("running")
-                or latest.get("started_at") != st.get("started_at")
-                or latest.get("stage") != st.get("stage")
-                or latest.get("heartbeat_at") != st.get("heartbeat_at")
-                or latest.get("stage_since") != st.get("stage_since")
-                or latest.get("cpu_seconds") != st.get("cpu_seconds")
-                or latest.get("yielding") != st.get("yielding")):
+        fields = ("running", "started_at", "stage", "heartbeat_at", "stage_since",
+                  "cpu_seconds", "yielding")
+        if not latest.get("running") or any(latest.get(k) != st.get(k) for k in fields):
             return {**latest, "watchdog": "status changed; no kill"}
-        try:
-            p.kill()
-            rc = p.wait(timeout=5)
-        except Exception as exc:
-            log.warning("failed to confirm stalled builder exit: %s", exc)
-            return {**latest, "watchdog": "termination unconfirmed; no kill recorded"}
-        if rc != -signal.SIGKILL:
-            return {**latest, "watchdog": "no owned process to kill"}
-        # wait() confirmed the owned child was reaped with SIGKILL.
+        result = ga.kill_owned(p, active, latest)
+        if result != "reaped":
+            return {**latest, "watchdog": result}
         st = {**latest, "running": False, "stage": "stalled",
               "stall_kills": int(latest.get("stall_kills") or 0) + 1,
               "error": reason + "; subprocess killed and reaped"}
         atomic_json(status_file, st)
-        _governor_record_failure(fp, f"stall-kill: {reason}",
-                                 key=f"stall:{st.get('started_at')}")
+        _record_graph_terminal(fp, "stalled", p.returncode)
         return st
 
 

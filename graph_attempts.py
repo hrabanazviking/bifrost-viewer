@@ -118,6 +118,43 @@ def park_reason(state, statuses):
     return None
 
 
+def _pidfd_api():
+    """Prefer Python's pair; use Linux libc wrappers when either is absent.
+
+    glibc 2.36+ exposes these syscalls; resolve both symbols before opening
+    a handle. Never guess architecture-specific syscall numbers or use kill(pid).
+    """
+    open_fd = getattr(os, "pidfd_open", None)
+    send = getattr(signal, "pidfd_send_signal", None)
+    if callable(open_fd) and callable(send):
+        return open_fd, send
+    import sys
+    if sys.platform != "linux":
+        raise OSError("Linux pidfd unavailable")
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    open_impl = libc.pidfd_open
+    open_impl.argtypes = [ctypes.c_int, ctypes.c_uint]
+    open_impl.restype = ctypes.c_int
+    send_impl = libc.pidfd_send_signal
+    send_impl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+    send_impl.restype = ctypes.c_int
+
+    def open_fd(pid):
+        fd = open_impl(pid, 0)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return fd
+
+    def send(fd, sig):
+        if send_impl(fd, sig, None, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    return open_fd, send
+
+
 def kill_owned(proc, active, status, timeout=5):
     """Signal only an exact, currently owned process with a kernel PID handle.
 
@@ -129,11 +166,12 @@ def kill_owned(proc, active, status, timeout=5):
             or birth(proc.pid) != active["pid_birth"]):
         return "no owned process to kill"
     try:
-        fd = os.pidfd_open(proc.pid)
+        open_fd, send = _pidfd_api()
+        fd = open_fd(proc.pid)
         try:
             if proc.poll() is not None or birth(proc.pid) != active["pid_birth"]:
                 return "no owned process to kill"
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            send(fd, signal.SIGKILL)
             rc = proc.wait(timeout=timeout)
         finally:
             os.close(fd)

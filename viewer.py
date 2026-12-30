@@ -948,7 +948,11 @@ def kick_off_build(force: bool = False) -> bool:
             # Durable startup recovery across different fingerprints is deferred.
             return False
         stall_kills = int(prev_status.get("stall_kills") or 0)
-        gstate = _attempt_state()
+        try:
+            gstate = _attempt_state()
+        except (ValueError, OSError) as exc:
+            log.warning("graph admission parked: unreadable governor state: %s", exc)
+            return False
         gchanged = bg.observe_fingerprint(gstate, fp, time.time())
         allowed, greason, attempt = bg.decision(gstate, fp, time.time(), force=force)
         if force:
@@ -998,8 +1002,16 @@ def kick_off_build(force: bool = False) -> bool:
         _build_proc.update({"proc": proc, "fp": fp, "attempt_id": ident, "started_at": time.time(),
                             "log_path": str(log_path), "retry_after": time.time() + BUILD_RETRY_DELAY})
         log.info("spawned graph_builder pid=%s fp=%s", proc.pid, fp)
-        ga.bind(gstate, ident, proc.pid, ga.birth(proc.pid))
-        _save_attempt_state(gstate)
+        # A spawn followed by a failed birth bind is an ownership fault,
+        # not a stall. Keep the durable reservation and the Popen reference.
+        try:
+            ga.bind(gstate, ident, proc.pid, ga.birth(proc.pid))
+            _save_attempt_state(gstate)
+        except (RuntimeError, OSError) as exc:
+            _build_proc["ownership_fault"] = str(exc)
+            log.warning("graph admission parked: spawn birth bind/persist failed: %s", exc)
+            return False
+        _build_proc.pop("ownership_fault", None)
         bg.audit(_governor_log_path(), "spawn", fp=fp, pid=proc.pid,
                  attempt=profile["attempt"], threads=profile["threads"],
                  nice=profile["nice"], reason=greason)
@@ -1046,9 +1058,18 @@ def _checked_build_status(fp: str) -> dict:
         proc = _build_proc["proc"]
         if proc is None or _build_proc["fp"] != fp:
             return _watchdog_check(status, fp)
-        state = _attempt_state()
+        try:
+            state = _attempt_state()
+        except (ValueError, OSError) as exc:
+            log.warning("graph admission parked: unreadable governor state: %s", exc)
+            return {**status, "watchdog": "unreadable governor state; parked"}
         active = state.get("active_attempt")
         ident = _build_proc.get("attempt_id")
+        if _build_proc.get("ownership_fault"):
+            # poll() safely reaps our own child, but no stall/success receipt
+            # can be attributed to an identity we failed to bind.
+            proc.poll()
+            return {**status, "watchdog": "spawn birth bind/persist failed; parked"}
         if ident in state["terminal_receipts"]:
             return status
         if not active or active.get("attempt_id") != ident:
@@ -1333,7 +1354,13 @@ def _watchdog_check(st: dict, fp: str) -> dict:
     with _build_proc_lock:
         p = _build_proc["proc"]
         latest = _read_build_status(fp)
-        state = _attempt_state()
+        if _build_proc.get("ownership_fault"):
+            return {**st, "watchdog": "spawn birth bind/persist failed; parked"}
+        try:
+            state = _attempt_state()
+        except (ValueError, OSError) as exc:
+            log.warning("graph admission parked: unreadable governor state: %s", exc)
+            return {**st, "watchdog": "unreadable governor state; parked"}
         active = state.get("active_attempt")
         if (not active or active.get("attempt_id") != _build_proc.get("attempt_id")
                 or _build_proc.get("fp") != fp

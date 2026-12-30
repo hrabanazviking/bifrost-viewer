@@ -58,14 +58,42 @@ def test_corrupt_existing_cache_can_rebuild(monkeypatch, isolated_cache):
 
 
 def test_crashed_build_is_persisted_and_retried(monkeypatch, isolated_cache):
-    viewer._build_proc.update(proc=SimpleNamespace(poll=lambda: 1), fp="v2_test", retry_after=0)
-    atomic_json(viewer._build_status_path("v2_test"), {"running": True})
+    # 1b contract: an OWNED crashed build (attempt identity bound, status
+    # matching) is accounted "failed" from its terminal receipt, persisted,
+    # and the governor retries it on the next maintenance tick.
+    import graph_attempts as ga
+    state = viewer._attempt_state()
+    ident = ga.reserve(state, "v2_test")
+    ga.bind(state, ident, 4242, "test-birth")
+    viewer._save_attempt_state(state)
+    viewer._build_proc.update(proc=SimpleNamespace(pid=4242, poll=lambda: 1),
+                              fp="v2_test", attempt_id=ident, retry_after=0)
+    atomic_json(viewer._build_status_path("v2_test"),
+                {"schema_version": ga.SCHEMA, "attempt_id": ident,
+                 "fingerprint": "v2_test", "pid": 4242, "pid_birth": "test-birth",
+                 "running": True, "stage": "compute"})
     assert viewer._checked_build_status("v2_test")["stage"] == "failed"
     assert not viewer._read_build_status("v2_test")["running"]
+    receipt = viewer._attempt_state()["terminal_receipts"][ident]
+    assert receipt["outcome"] == "failed"
     calls = []
     monkeypatch.setattr(viewer, "kick_off_build", lambda: calls.append(True))
     viewer._maintenance_tick()
     assert calls == [True]
+
+
+def test_unowned_crashed_status_parks_fail_closed(monkeypatch, isolated_cache):
+    # 1b contract: a crashed status with no attempt identity is never
+    # accounted as a build outcome; it is reported parked for operator
+    # review and the on-disk status is left untouched. (Pre-1b code
+    # marked any disk status "failed"; 1a already crashed on this test's
+    # pid-less proc stub.)
+    viewer._build_proc.update(proc=SimpleNamespace(pid=999, poll=lambda: 1), fp="v2_test", retry_after=0)
+    atomic_json(viewer._build_status_path("v2_test"), {"running": True})
+    out = viewer._checked_build_status("v2_test")
+    assert out["watchdog"] == "uncertain ownership; parked"
+    assert viewer._read_build_status("v2_test")["running"]
+    assert viewer._attempt_state()["terminal_receipts"] == {}
 
 
 def test_startup_survives_unavailable_database(monkeypatch):

@@ -235,3 +235,25 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: Code: ingest/
 
 Coverage note: Static source review only; no executions or writes. Ten distinct new proposals; sampled, not exhaustive.
 
+
+
+## 2026-12-31
+
+Default branch `main` at [`775bb8c10913`](https://github.com/hrabanazviking/bifrost-viewer/tree/775bb8c10913350c858f579105a741555923441e); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **ingest/diagnostics.py inspect_database** — Distinguish unsupported or unavailable vector schema from a valid vector dimension mismatch
+   - Payoff: Provides useful diagnostic categories
+   - Check: Mock missing extension and valid vector type.
+2. **ingest/diagnostics.py inspect_database** — Return named schema expectation and actual revision when available
+   - Payoff: Allows reproducible diagnostics without modifying database
+   - Check: Fixtures for two schema versions.
+3. **ingest/diagnostics.py inspect_database** — Add elapsed timings per named check rather than one opaque duration
+   - Payoff: Identifies expensive read-only diagnostics
+   - Check: Inject fake clock and verify timing records.
+4. **ingest/diagnostics.py inspect_database** — Return a machine-readable list of failed checks distinct from observed counts
+   - Payoff: Simplifies consumers that need explanatory summary
+   - Check: Simulated nonzero orphan and zero embedding results.
+
+Coverage note: 4 qualifying public proposals; bounded sample, no code changes or tests executed.

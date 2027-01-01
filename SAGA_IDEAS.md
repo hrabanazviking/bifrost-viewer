@@ -257,3 +257,43 @@ Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinne
    - Check: Simulated nonzero orphan and zero embedding results.
 
 Coverage note: 4 qualifying public proposals; bounded sample, no code changes or tests executed.
+
+
+## 2027-01-01
+
+Default branch `main` at [`a3d5d8bb7af5`](https://github.com/hrabanazviking/bifrost-viewer/tree/a3d5d8bb7af5c4c6951f1bbf4ada22a78741562a); public, active.
+
+Proposal-only review by Sága | RuneForgeAI Research Skald. Scope: bounded pinned-source sample and cumulative idea-ledger comparison. No execution.
+
+1. **clients/bifrost_client.py BifrostClient.request** — Content type diagnostics: Distinguish an otherwise successful non-JSON content response from malformed JSON with a typed error
+   - Payoff: Explains intermediary errors without echoing response content
+   - Check: Stub successful text and valid JSON content responses..
+2. **clients/bifrost_client.py BifrostClient.request** — Retry policy invariant: Validate policy configuration positive integer attempts and relationship of per-attempt and global deadline at startup
+   - Payoff: Avoids impossible client settings
+   - Check: Check policy fixture with zero attempts and valid defaults..
+3. **clients/bifrost_client.py BifrostClient.wait** — Polling receipt precision: Expose last observed nonterminal status via a safe structured timeout result
+   - Payoff: Helps users know a job is not necessarily failed
+   - Check: Fake clock and queued-to-running sequence ending at deadline..
+4. **clients/bifrost_client.py run** — Stable input read: Read note via one bounded byte snapshot and decode once instead of separate size observation and read
+   - Payoff: Keeps submitted bytes and claimed size consistent
+   - Check: Use a synthetic stream one byte over the limit and a valid UTF-8 boundary..
+5. **clients/bifrost_client.py run** — Machine-readable CLI error mode: Offer structured error output including HTTP status and retry delay alongside existing human output
+   - Payoff: Supports agent supervision without parsing log sentences
+   - Check: Compare fixtures for permission denial and temporary retry..
+6. **ingest/diagnostics.py inspect_database** — Diagnostic snapshot timing: Add read-only query duration and snapshot age to the emitted report
+   - Payoff: Allows distinguishing expensive checks from actual data counts
+   - Check: Stub two timed query phases and verify counts unchanged..
+7. **inference.py ChatRouter** — Lifecycle receipt: Make close idempotent and expose closed state in diagnostics
+   - Payoff: Allows shutdown supervisor to distinguish closed router from temporary provider failure
+   - Check: Fake client counts repeated closes..
+8. **inference.py ChatRouter** — Router clock dependency: Inject monotonic clock for deterministic request and health-cache expiry fixtures
+   - Payoff: Makes time-dependent behavior testable without sleeps
+   - Check: Compare boundary clocks for expired and fresh cache..
+9. **inference.py ChatRouter** — Policy diagnostic field: Return invalid field name/category without reflecting values on policy validation failure
+   - Payoff: Makes operator correction precise
+   - Check: Test malformed concurrency and temperature fixtures..
+10. **inference.py ChatRouter** — Connection vs response budget: Publish elapsed admission and provider response phases separately in a nonpayload metric
+   - Payoff: Helps diagnose whether bottleneck is queue or request
+   - Check: Fake queue wait and slow response independently..
+
+Coverage note: 10 qualifying public proposals; bounded sample, no code changes or tests executed.
